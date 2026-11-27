@@ -12,7 +12,7 @@ import type {
   ClienteOk,
   ApiErrorResponse,
 } from "@/types/seguros-caracas";
-import type { Result } from "@/lib/api/seguros-caracas";
+import type { ClienteRequestOptions, Result } from "@/lib/api/seguros-caracas";
 import {
   checkCiudadesQuery,
   checkSectoresQuery,
@@ -103,7 +103,12 @@ export const segurosCaracasDemoClient = {
     return ok(PROPUESTAS);
   },
 
-  async getCliente(nacionalidad: string, cedulaRif: string): Promise<Result<ClienteOk | ApiErrorResponse>> {
+  async getCliente(
+    nacionalidad: string,
+    cedulaRif: string,
+    _opts?: ClienteRequestOptions
+  ): Promise<Result<ClienteOk | ApiErrorResponse>> {
+    void _opts;
     const q = checkClienteQuery(nacionalidad, cedulaRif);
     if (!q.ok) return { ok: false, status: 0, error: "invalid_request" };
     await delay();

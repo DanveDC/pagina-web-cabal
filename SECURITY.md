@@ -51,28 +51,35 @@ Defense in depth, in order:
 4. **Rate limiting** — per client IP, fixed window. Catalog `60/min`, sensitive
    `10/min` (tunable). Buckets are **namespaced by auth state**
    (`auth` / `anon` / `pub`) so an unauthenticated flood cannot exhaust a
-   legitimate caller's quota. Client IP is taken from `IP_HEADER`
-   (`do-connecting-ip`) or the **rightmost** `X-Forwarded-For` entry — a
-   client-supplied left-most XFF is ignored. The bucket map is swept every 15s
-   and hard-capped at 50k keys. Returns `429` + `Retry-After`.
-5. **Method + segment allowlist** — only mapped segments (case-sensitive,
-   prototype-safe `hasOwnProperty`); `GET` for catalog, `POST` only for
-   `suscribir`; everything else `404`/`405`. Extra path segments are ignored —
-   the upstream path always comes from the fixed `ROUTE_MAP`.
+   legitimate caller's quota. Client IP is read **strictly** from `IP_HEADER`
+   (default `do-connecting-ip`, taking the rightmost entry) with no fallback to
+   unconfigured spoofable headers (`x-forwarded-for`, `x-real-ip`,
+   `cf-connecting-ip`). Setting `IP_HEADER=""` returns `"no-ip"` immediately
+   (fail-safe single bucket). The bucket map is swept every 15s and hard-capped
+   at 50k keys. Returns `429` + `Retry-After`.
+5. **Method + segment allowlist** — only single-segment mapped routes
+   (`path.length === 1`, case-sensitive, prototype-safe `hasOwnProperty`); `GET`
+   for catalog, `POST` only for `suscribir`; everything else `404`/`405`.
 6. **Schema validation** — every client-controlled value is parsed with Zod
    (`*.schema.ts`); unexpected keys are rejected (`.strict()`); catalog codes
-   are alphanumeric-only; `documentos[].urlDocumento` must be an `https:` URL.
+   are alphanumeric-only; `documentos` is capped at `max(0)` until allowlisted
+   document upload is built (preventing blind SSRF).
    The browser runs the **same schemas** (`src/lib/validation/seguros-caracas.ts`)
    plus field-level sanitisation before any request is sent — a known-bad
    request never leaves the client, and the server re-validates regardless.
 7. **Server-side credential injection** — `cdProductor` / `cdConvenio` /
    `cdUsuario` are set from env *after* the spread of client data; the client
    cannot supply or override them.
-8. **Upstream hardening** — fixed base URL (no SSRF surface), fully
-   percent-encoded query, `redirect: "error"`, `AbortController` timeout, JSON
-   content-type check, response-size cap.
-9. **Error hygiene** — upstream errors are logged server-side with a request id;
-   responses carry only a short machine code (`{ "error": "upstream_timeout" }`).
+8. **Shared upstream client (`src/lib/api/sc-upstream.ts`)** — internal routes
+   (`/api/consultar-cliente`, `/api/emitir/hogar`, `/api/mcp`,
+   `/api/seguros-caracas/*`) call Seguros Caracas directly through a single
+   hardened server module (no HTTP loopback hops): fixed base URL, percent-encoded
+   query, `redirect: "error"`, `AbortController` timeout, JSON content-type check,
+   and response-size cap.
+9. **Error & log hygiene** — upstream errors log only the query-free path and
+   error name (never query strings, raw error objects, or PII); responses carry
+   only a short machine code (`{ "error": "upstream_timeout" }`) and
+   `Cache-Control: no-store`.
 
 ### Supply chain
 - `npm audit --omit=dev --audit-level=high` is clean; wired as `npm run audit:ci`.
@@ -82,26 +89,63 @@ Defense in depth, in order:
 - Multi-stage build, `output: "standalone"`, runs as non-root `nextjs` user,
   no dev dependencies in the runtime image, `HEALTHCHECK` on `/api/health`.
 
-### Emisión anti-abuse (`/api/emitir/hogar`)
+### Emisión & client-lookup anti-abuse (`/api/emitir/hogar`, `/api/consultar-cliente`)
 
-- **Per-IP limit:** `RL_EMIT_MAX` emissions per `RL_WINDOW_MS` (default 3/min).
+- **Per-IP limit:** `RL_EMIT_MAX` emissions per `RL_WINDOW_MS` (default 3/min);
+  `RL_SENSITIVE_MAX` lookups per `RL_WINDOW_MS` (default 10/min).
 - **Global daily cap:** `EMIT_DAILY_MAX` (default 50) per America/Caracas day,
-  counted only for requests that pass every other check. Logs `[ALERTA-EMISION]`
-  at 80% and when the cap is hit. In-memory: resets on redeploy, single instance.
-- **Cloudflare Turnstile:** when `TURNSTILE_SECRET_KEY` is set, a valid token in
-  `x-turnstile-token` is required (fail-closed: Cloudflare unreachable → 503).
-  The widget renders on the confirmation step when
-  `NEXT_PUBLIC_TURNSTILE_SITE_KEY` is set. Set both keys or neither.
-- **Order:** service enabled → origin → per-IP limit → Turnstile → body → daily cap → SC.
+  enforced on both `/api/emitir/hogar` and `/api/mcp` (`suscribir`) only **after**
+  service readiness and Zod schema validation pass, with rollback on `400`/`503`
+  config/validation failures. Logs `[ALERTA-EMISION]` at 80% and when the cap is
+  hit. In-memory: resets on redeploy, single instance.
+- **Cloudflare Turnstile:** protects both `POST /api/emitir/hogar`
+  (`action: "emitir_hogar"`) and `GET /api/consultar-cliente`
+  (`action: "consultar_cliente"`) via `x-turnstile-token`. Verifies `action` and
+  `hostname` (from `ALLOWED_ORIGINS` in prod) for real secrets. **Fail-closed in
+  production**: if `SC_PROXY_ENABLED=true` and `TURNSTILE_SECRET_KEY` is missing,
+  both routes return `503 turnstile_not_configured`.
+- **Order (`/api/emitir/hogar`):** service & credentials ready → origin → per-IP
+  limit → Turnstile → multipart size cap → JSON + Zod body validation + cédula
+  magic-byte validation → daily cap → SC upstream → optional post-emission
+  intake sync.
+- **Caching:** all responses include `Cache-Control: no-store`.
 
-### Private link for `/emitir` (`EMITIR_ACCESS_KEY`)
+### Cédula upload validation & post-emission intake sync
 
-When set (runtime secret), `src/proxy.ts` gates `/emitir`, `/api/emitir/*` and
-`/api/consultar-cliente`: `?acceso=<key>` sets an httpOnly cookie holding an
-HMAC of the key (never the key) and redirects to the clean URL; without a valid
-cookie pages show `/acceso-restringido` and APIs return 401. Prefetch requests
-are not exempt from the proxy, so the gate cannot be bypassed with a prefetch
-header. Rotating the key revokes every issued cookie.
+- **Mandatory cédula document (`src/lib/security/document-validation.ts`):**
+  every `POST /api/emitir/hogar` request requires `multipart/form-data` with
+  `payload` (JSON) and `cedula` (`jpg`, `jpeg`, `png`, or `pdf`, max
+  `CEDULA_MAX_BYTES` = 10 MB default, clamped 1–25 MB). Both client and server
+  inspect binary magic bytes (`FF D8 FF`, `89 50 4E 47 0D 0A 1A 0A`, `%PDF-`)
+  and reject mismatched extensions or spoofed MIME types. Filenames are
+  sanitized for display/metadata only (never used in filesystem paths) and
+  hashed server-side with SHA-256. Both the Zod payload and the document are
+  validated **before** consuming the daily emission cap.
+- **Post-emission intake sync (`src/lib/api/intake-sync.ts`):** disabled by
+  default (`INTAKE_SYNC_ENABLED=false`) and gated on
+  `NEXT_PUBLIC_SC_AMBIENTE=produccion` (unless `INTAKE_SYNC_ALLOW_PRUEBAS=true`).
+  Runs **only after** Seguros Caracas confirms `cdError: 0` with `poliza`. Sends
+  `POST ${INTAKE_SYNC_URL}` as `multipart/form-data` (`metadata` JSON without
+  broker secrets + `archivo` binary as `cedula.<ext>`) with headers
+  `X-Intake-Token`, `Idempotency-Key: sc-<cdRamo>-<cdSucursal>-<nuPoliza>-<nuRecibo>`,
+  and optional `CF-Access-Client-Id` / `CF-Access-Client-Secret`. Enforces
+  `https://` in production (rejecting loopback/link-local hosts),
+  `redirect: "error"`, `AbortController` timeout (`1000..10000` ms), bounded
+  response reading (8 KB), and 1 retry on network/timeout/5xx (no retry on 4xx).
+  Strictly fault-tolerant: intake sync failures never hide an emitted SC policy, log only
+  `[intake-sync] status=<status|err.name> poliza=<nuPoliza>` (zero PII/tokens),
+  and return `{ revision: { estado: "pendiente_reintento" } }`.
+
+### Private link & access gate for `/emitir` (`EMITIR_ACCESS_KEY`)
+
+When set (runtime secret), `src/proxy.ts` gates `/emitir`, `/api/emitir/*`
+(except `POST /api/emitir/acceso`) and `/api/consultar-cliente`. Users can
+authenticate via `POST /api/emitir/acceso` (form on `/acceso-restringido`) or
+legacy `?acceso=<key>` links. Key and cookie comparisons use constant-time
+SHA-256 digests (`safeEqual`), failed attempts are rate-limited per IP, and
+responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+Prefetch requests are not exempt from the proxy. Rotating the key revokes every
+issued cookie.
 
 ### Demo mode (`NEXT_PUBLIC_SC_DEMO=true`)
 

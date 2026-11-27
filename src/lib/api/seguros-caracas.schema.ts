@@ -14,8 +14,10 @@ const code = z
   .regex(/^-?[A-Za-z0-9]+$/, "invalid code format"); // "-1" = SIN CIUDAD
 
 const shortText = z.string().trim().max(120);
+const requiredShortText = z.string().trim().min(1).max(120);
 const address = z.string().trim().max(50);
-const coord = z.string().trim().max(24).regex(/^-?[0-9]*\.?[0-9]*$/).or(z.literal(""));
+const requiredAddress = z.string().trim().min(1).max(50);
+const coord = z.string().trim().max(24).regex(/^-?\d+(?:\.\d+)?$/).or(z.literal(""));
 
 export const catalogQuery = {
   listas: z.object({}).strict(),
@@ -34,27 +36,68 @@ export type CatalogSegment = keyof typeof catalogQuery;
 
 const persona = z
   .object({
-    nacionalidad: z.enum(["V", "E", "J", "G", ""]).catch(""),
-    cedulaRif: z.number().int().nonnegative(),
+    nacionalidad: z.enum(["V", "E", "J", "G"]),
+    cedulaRif: z.number().int().min(1).max(9_999_999_999),
     nombres: shortText,
-    apellidosRazonSocial: shortText,
+    apellidosRazonSocial: requiredShortText,
     edoCivil: z.string().trim().max(2),
-    sexo: z.enum(["M", "F", "X", ""]).catch(""),
+    sexo: z.enum(["M", "F", "X"]),
     feNacimiento: z
       .string()
       .trim()
       .regex(/^(\d{2}\/\d{2}\/\d{4})?$/, "expected DD/MM/YYYY")
       .max(10),
     pais: shortText,
-    estado: shortText,
-    ciudad: shortText,
-    email: z.string().trim().email().max(120).or(z.literal("")),
-    direccion: shortText,
-    cdAreaTlf: z.string().trim().max(5).regex(/^[0-9]*$/),
-    nuTlf: z.string().trim().max(15).regex(/^[0-9]*$/),
+    estado: requiredShortText,
+    ciudad: requiredShortText,
+    email: z.string().trim().email().max(120),
+    direccion: requiredShortText,
+    cdAreaTlf: z.string().trim().min(2).max(5).regex(/^[0-9]+$/),
+    nuTlf: z.string().trim().min(7).max(15).regex(/^[0-9]+$/),
     profesion: shortText,
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const isJuridica = val.nacionalidad === "J" || val.nacionalidad === "G";
+    if (isJuridica) {
+      if (val.sexo !== "X") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["sexo"],
+          message: "juridica must use sexo X",
+        });
+      }
+      return;
+    }
+    if (!val.nombres) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["nombres"],
+        message: "nombres is required for natural persons",
+      });
+    }
+    if (val.sexo !== "M" && val.sexo !== "F") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sexo"],
+        message: "natural person must use sexo M or F",
+      });
+    }
+    if (!val.edoCivil) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["edoCivil"],
+        message: "edoCivil is required for natural persons",
+      });
+    }
+    if (!val.feNacimiento) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["feNacimiento"],
+        message: "feNacimiento is required for natural persons",
+      });
+    }
+  });
 
 const hogar = z
   .object({
@@ -65,11 +108,11 @@ const hogar = z
     deSector: shortText,
     cdSector: code,
     cdPostal: z.string().trim().max(10),
-    deInmueble: shortText,
-    deCalle: shortText,
+    deInmueble: requiredShortText,
+    deCalle: requiredShortText,
     x: coord,
     y: coord,
-    deDireccion1: address,
+    deDireccion1: requiredAddress,
     deDireccion2: address,
     cdIndole: code,
   })
@@ -79,7 +122,7 @@ export const suscribirBody = z
   .object({
     pedido: z
       .object({
-        cdOpcion: z.number().int(),
+        cdOpcion: z.number().int().min(1),
         // Codes confirmed by Seguros Caracas: moneda 01 Bs. / 02 USD;
         // frecuencia A anual, S semestral, C cuatrimestral, T trimestral.
         cdMoneda: z.enum(["01", "02"]),
@@ -88,6 +131,8 @@ export const suscribirBody = z
         hogar,
         asegurado: persona,
         tomador: persona,
+        // Document upload is not yet built; keep max(0) to prevent blind SSRF
+        // via arbitrary upstream-fetched URLs until allowlisted storage exists.
         documentos: z
           .array(
             z
@@ -95,8 +140,6 @@ export const suscribirBody = z
                 cdRamo: z.number().int(),
                 cdDocumento: z.number().int(),
                 cdRamoDocumento: z.number().int(),
-                // https only — the value is forwarded to the SC upstream, which
-                // may fetch/render it. Blocks javascript:/data:/file:/SSRF URLs.
                 urlDocumento: z
                   .string()
                   .trim()
@@ -112,7 +155,7 @@ export const suscribirBody = z
               })
               .strict()
           )
-          .max(20),
+          .max(0, "document uploads are not yet enabled"),
         domicilio: z
           .object({
             tpCuenta: z.string().trim().max(4),

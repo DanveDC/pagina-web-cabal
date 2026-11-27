@@ -37,6 +37,8 @@ const MESSAGES: Record<string, string> = {
     "No se pudo completar la verificación de seguridad. Por favor resuélvala de nuevo e intente otra vez.",
   captcha_unavailable:
     "La verificación de seguridad no está disponible en este momento. Por favor intente en unos minutos.",
+  turnstile_not_configured:
+    "La verificación de seguridad no está configurada en este momento. Por favor intente más tarde.",
   forbidden_origin:
     "No se pudo validar el origen de la solicitud. Recargue la página e intente nuevamente.",
   unauthorized:
@@ -53,6 +55,14 @@ const MESSAGES: Record<string, string> = {
     "Seguros Caracas devolvió una respuesta demasiado grande para procesar.",
   invalid_parameters:
     "Algunos datos ingresados no son válidos. Revise la información e intente nuevamente.",
+  invalid_payload:
+    "Algunos datos de la solicitud no son válidos. Revise la información e intente nuevamente.",
+  invalid_multipart:
+    "No se pudo procesar el formulario adjunto. Recargue la página e intente nuevamente.",
+  missing_cedula:
+    "Debe adjuntar una imagen o PDF legible de la cédula del asegurado antes de emitir.",
+  invalid_cedula:
+    "El archivo de cédula adjunto no es válido. Use una imagen JPG/PNG o PDF (máx. 10 MB).",
   invalid_json:
     "La solicitud no pudo ser interpretada. Recargue la página e intente nuevamente.",
   payload_too_large:

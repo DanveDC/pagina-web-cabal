@@ -60,12 +60,16 @@ services:
       - key: NEXT_PUBLIC_SC_DEMO
         scope: BUILD_TIME
         value: "true"
-      # Cloudflare Turnstile site key (public). Empty = anti-bot widget off.
+      # Cloudflare Turnstile site key (public). Required in prod when SC_PROXY_ENABLED=true.
       - key: NEXT_PUBLIC_TURNSTILE_SITE_KEY
-        scope: BUILD_TIME
+        scope: RUN_AND_BUILD_TIME
         value: ""
-      # TURNSTILE_SECRET_KEY: add in the dashboard as a SECRET together with the
-      # site key above. Set both or neither (secret without widget blocks emisión).
+      # Cloudflare Turnstile secret key (server-only). Fails closed (503) in prod
+      # if SC_PROXY_ENABLED=true and this secret is unset.
+      - key: TURNSTILE_SECRET_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "EV[REPLACE_IN_DASHBOARD]"
 
       # ── Set these in the dashboard before enabling the proxy ──
       # SC_BASE_URL is intentionally NOT defaulted here: with the proxy enabled
@@ -96,6 +100,37 @@ services:
         scope: RUN_TIME
         type: SECRET
         value: "EV[REPLACE_IN_DASHBOARD]"
+      # Production origins only — do NOT re-add the raw DigitalOcean default origin
+      # (*.ondigitalocean.app) in production.
       - key: ALLOWED_ORIGINS
         scope: RUN_TIME
-        value: https://monkfish-app-nf3lg.ondigitalocean.app,https://cabalasesores.com,https://www.cabalasesores.com
+        value: https://cabalasesores.com,https://www.cabalasesores.com
+
+      # ── Post-emission intake sync to Cabal's internal review queue ──
+      # Disabled by default. Only activates when INTAKE_SYNC_ENABLED=true AND
+      # NEXT_PUBLIC_SC_AMBIENTE=produccion (unless INTAKE_SYNC_ALLOW_PRUEBAS=true).
+      - key: INTAKE_SYNC_ENABLED
+        scope: RUN_TIME
+        value: "false"
+      - key: INTAKE_SYNC_URL
+        scope: RUN_TIME
+        value: ""
+      - key: INTAKE_SYNC_TOKEN
+        scope: RUN_TIME
+        type: SECRET
+        value: "EV[REPLACE_IN_DASHBOARD]"
+      - key: INTAKE_CF_ACCESS_CLIENT_ID
+        scope: RUN_TIME
+        type: SECRET
+        value: "EV[REPLACE_IN_DASHBOARD]"
+      - key: INTAKE_CF_ACCESS_CLIENT_SECRET
+        scope: RUN_TIME
+        type: SECRET
+        value: "EV[REPLACE_IN_DASHBOARD]"
+      - key: INTAKE_SYNC_TIMEOUT_MS
+        scope: RUN_TIME
+        value: "8000"
+      # Max cédula file size (defaults to 10 MB matching the /emitir UI).
+      - key: CEDULA_MAX_BYTES
+        scope: RUN_TIME
+        value: "10485760"

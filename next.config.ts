@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 // Static response headers applied to every route. The per-request CSP (with a
-// script nonce) is set in src/middleware.ts.
+// script nonce) is set in src/proxy.ts.
 const securityHeaders = [
   {
     key: "Strict-Transport-Security",

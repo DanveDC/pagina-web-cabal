@@ -265,3 +265,130 @@ test("payload: cdMonedaPago = cdMoneda and area code without leading 0", () => {
     assert.match(r.payload.pedido.asegurado.cdAreaTlf, /^[1-9]\d{2}$/);
   }
 });
+
+test("suscribirBody schema rejects invalid enums, zero cedula, empty mandatory fields, and non-empty documentos (L-1)", async () => {
+  const { suscribirBody } = await import("@/lib/api/seguros-caracas.schema");
+
+  // Valid natural person passes.
+  const naturalRes = buildSuscribirPayload(validForm(), { cdOpcion: 1, cdMoneda: "02", frPago: "A" });
+  assert.equal(naturalRes.ok, true);
+  if (!naturalRes.ok) return;
+  const basePayload = naturalRes.payload;
+  assert.equal(suscribirBody.safeParse(basePayload).success, true);
+
+  // Valid persona jurídica (J) with sexo "X" and empty nombres/edoCivil/feNacimiento passes.
+  const juridicaForm = validForm();
+  juridicaForm.asegurado = {
+    ...PERSONA_EMPTY,
+    nacionalidad: "J",
+    cedulaRif: "405144750",
+    apellidosRazonSocial: "ACME C.A.",
+    email: "info@acme.com",
+    estado: "DISTRITO CAPITAL",
+    ciudad: "CARACAS",
+    direccion: "Zona Industrial",
+    cdAreaTlf: "212",
+    nuTlf: "5551234",
+  };
+  const jurRes = buildSuscribirPayload(juridicaForm, { cdOpcion: 1, cdMoneda: "02", frPago: "A" });
+  assert.equal(jurRes.ok, true);
+  if (jurRes.ok) {
+    assert.equal(jurRes.payload.pedido.asegurado.sexo, "X");
+    assert.equal(suscribirBody.safeParse(jurRes.payload).success, true);
+  }
+
+  // Invalid nacionalidad / sexo must NOT be silently coerced to "".
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: { ...basePayload.pedido, asegurado: { ...basePayload.pedido.asegurado, nacionalidad: "Z" } },
+    }).success,
+    false
+  );
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: { ...basePayload.pedido, asegurado: { ...basePayload.pedido.asegurado, sexo: "INVALID" } },
+    }).success,
+    false
+  );
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: { ...basePayload.pedido, asegurado: { ...basePayload.pedido.asegurado, sexo: "" } },
+    }).success,
+    false
+  );
+
+  // cedulaRif must be >= 1 and within upper bound.
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: { ...basePayload.pedido, asegurado: { ...basePayload.pedido.asegurado, cedulaRif: 0 } },
+    }).success,
+    false
+  );
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: {
+        ...basePayload.pedido,
+        asegurado: { ...basePayload.pedido.asegurado, cedulaRif: 10_000_000_000 },
+      },
+    }).success,
+    false
+  );
+
+  // coord rejects bare "-", ".", "-." while allowing "" and valid signed decimals.
+  for (const badCoord of ["-", ".", "-.", "1.2.3", "abc"]) {
+    assert.equal(
+      suscribirBody.safeParse({
+        pedido: { ...basePayload.pedido, hogar: { ...basePayload.pedido.hogar, x: badCoord } },
+      }).success,
+      false,
+      `coord ${badCoord} should fail`
+    );
+  }
+  for (const goodCoord of ["", "0", "-66.8792", "10.4806"]) {
+    assert.equal(
+      suscribirBody.safeParse({
+        pedido: { ...basePayload.pedido, hogar: { ...basePayload.pedido.hogar, x: goodCoord } },
+      }).success,
+      true,
+      `coord ${goodCoord} should pass`
+    );
+  }
+
+  // Mandatory persona & hogar fields cannot be empty.
+  for (const field of ["apellidosRazonSocial", "email", "estado", "ciudad", "direccion", "cdAreaTlf", "nuTlf"] as const) {
+    assert.equal(
+      suscribirBody.safeParse({
+        pedido: { ...basePayload.pedido, asegurado: { ...basePayload.pedido.asegurado, [field]: "" } },
+      }).success,
+      false,
+      `empty asegurado.${field} should fail`
+    );
+  }
+  for (const field of ["deInmueble", "deCalle", "deDireccion1"] as const) {
+    assert.equal(
+      suscribirBody.safeParse({
+        pedido: { ...basePayload.pedido, hogar: { ...basePayload.pedido.hogar, [field]: "" } },
+      }).success,
+      false,
+      `empty hogar.${field} should fail`
+    );
+  }
+
+  // documentos must be empty (max(0)) to prevent blind SSRF until upload is implemented.
+  assert.equal(
+    suscribirBody.safeParse({
+      pedido: {
+        ...basePayload.pedido,
+        documentos: [
+          {
+            cdRamo: 87,
+            cdDocumento: 1,
+            cdRamoDocumento: 1,
+            urlDocumento: "https://example.com/doc.pdf",
+          },
+        ],
+      },
+    }).success,
+    false
+  );
+});

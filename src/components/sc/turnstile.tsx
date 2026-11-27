@@ -43,10 +43,13 @@ function loadScript(): Promise<void> {
 
 export function Turnstile({
   siteKey,
+  action,
   onToken,
   resetSignal = 0,
 }: {
   siteKey: string;
+  /** Optional Turnstile action name verified server-side. */
+  action?: string;
   /** Called with a fresh token, or "" when it expires / errors. */
   onToken: (token: string) => void;
   /** Change this number to force a reset (tokens are single-use). */
@@ -68,6 +71,7 @@ export function Turnstile({
         widgetId.current = window.turnstile.render(ref.current, {
           sitekey: siteKey,
           language: "es",
+          ...(action ? { action } : {}),
           callback: (t: string) => onTokenRef.current(t),
           "expired-callback": () => onTokenRef.current(""),
           "error-callback": () => onTokenRef.current(""),
@@ -78,13 +82,16 @@ export function Turnstile({
       cancelled = true;
       if (widgetId.current && window.turnstile) window.turnstile.remove(widgetId.current);
       widgetId.current = null;
+      onTokenRef.current("");
     };
-  }, [siteKey]);
+  }, [siteKey, action]);
 
   useEffect(() => {
-    if (resetSignal && widgetId.current && window.turnstile) {
-      window.turnstile.reset(widgetId.current);
+    if (resetSignal > 0) {
       onTokenRef.current("");
+      if (widgetId.current && window.turnstile) {
+        window.turnstile.reset(widgetId.current);
+      }
     }
   }, [resetSignal]);
 
