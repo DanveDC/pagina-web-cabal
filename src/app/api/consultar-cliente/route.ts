@@ -1,76 +1,125 @@
 // ─── Internal route: consultar cliente (PII lookup) ────────────────────────
-// The browser calls this route. It injects SC_PROXY_TOKEN server-side and
-// forwards to /api/seguros-caracas/cliente. The token never reaches the
-// browser; the SC proxy still performs full Zod validation and credential
-// injection.
+// The browser calls this route. It validates origin, rate limits per client IP,
+// enforces Cloudflare Turnstile (fail-closed in production), validates query
+// params with Zod, and calls Seguros Caracas directly via sc-upstream.ts
+// (no HTTP loopback hop, broker credentials stay server-side).
 
 import { NextRequest, NextResponse } from "next/server";
 import { rateLimit, clientIp } from "@/lib/security/rate-limit";
-import { rateLimit as rlConfig } from "@/lib/security/env";
+import {
+  ALLOWED_ORIGINS,
+  isProd,
+  rateLimit as rlConfig,
+  segurosCaracas,
+  turnstile as turnstileConfig,
+} from "@/lib/security/env";
 import { isAllowedOrigin } from "@/lib/security/origin";
-
-// Internal hop to our own SC proxy over loopback (same container): never via the
-// public edge, which rewrites 5xx bodies and would route through the egress IPs.
-const SELF = `http://127.0.0.1:${process.env.PORT ?? 3000}`;
+import {
+  resolveExpectedHostnames,
+  turnstileGateMode,
+  verifyTurnstile,
+} from "@/lib/security/turnstile";
+import { catalogQuery } from "@/lib/api/seguros-caracas.schema";
+import { checkScServiceReady, scConsultarCliente } from "@/lib/api/sc-upstream";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function json(
+  body: unknown,
+  status: number,
+  extraHeaders?: Record<string, string>
+): NextResponse {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
+    },
+  });
+}
+
+function fail(
+  status: number,
+  code: string,
+  extraHeaders?: Record<string, string>
+): NextResponse {
+  return json({ error: code }, status, { "X-SC-Error": code, ...extraHeaders });
+}
+
 export async function GET(req: NextRequest) {
-  const token = process.env.SC_PROXY_TOKEN;
-  if (!token) {
-    return NextResponse.json({ error: "service_disabled" }, { status: 503 });
+  const ready = checkScServiceReady("/api/consultar-cliente", { productor: true });
+  if (!ready.ok) {
+    return fail(ready.status, ready.code);
   }
 
   // Browser-only entry point: a real Origin/Referer is required.
   if (!isAllowedOrigin(req)) {
-    return NextResponse.json({ error: "forbidden_origin" }, { status: 403 });
+    return fail(403, "forbidden_origin");
   }
 
-  // Rate-limit here, at the real entry point: the downstream fetch to the SC
-  // proxy is server-to-server and carries no client IP, so its limiter would
-  // otherwise bucket every lookup into one global key.
+  const ip = clientIp(req);
   const rl = rateLimit(
-    `GET:consultar-cliente:${clientIp(req)}`,
+    `GET:consultar-cliente:${ip}`,
     rlConfig.sensitiveMax,
     rlConfig.windowMs
   );
   if (!rl.ok) {
-    return NextResponse.json(
-      { error: "rate_limited" },
+    return fail(429, "rate_limited", {
+      "Retry-After": String(rl.retryAfterSec),
+      "RateLimit-Limit": String(rl.limit),
+      "RateLimit-Remaining": "0",
+    });
+  }
+
+  // Anti-bot: fail-closed in production when live SC proxy is enabled.
+  const gate = turnstileGateMode({
+    isProd,
+    scProxyEnabled: segurosCaracas.enabled,
+    secretKey: turnstileConfig.secretKey,
+    scAmbiente: segurosCaracas.ambiente,
+  });
+  if (gate.mode === "misconfigured") {
+    return fail(503, "turnstile_not_configured");
+  }
+  if (gate.mode === "enforce") {
+    const check = await verifyTurnstile(
+      req.headers.get("x-turnstile-token"),
+      ip,
+      turnstileConfig.secretKey,
       {
-        status: 429,
-        headers: {
-          "Retry-After": String(rl.retryAfterSec),
-          "RateLimit-Limit": String(rl.limit),
-          "RateLimit-Remaining": "0",
-        },
+        timeoutMs: turnstileConfig.timeoutMs,
+        expectedAction: "consultar_cliente",
+        expectedHostnames: isProd
+          ? resolveExpectedHostnames(ALLOWED_ORIGINS, req.headers.get("host"))
+          : undefined,
       }
     );
+    if (!check.ok) {
+      return check.reason === "unavailable"
+        ? fail(503, "captcha_unavailable")
+        : fail(403, "captcha_failed");
+    }
   }
 
-  // Forward to our own SC proxy with the Bearer token injected server-side.
-  const params = new URL(req.url).searchParams.toString();
-  let res: Response;
-  try {
-    res = await fetch(`${SELF}/api/seguros-caracas/cliente${params ? `?${params}` : ""}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-    });
-  } catch {
-    return NextResponse.json({ error: "upstream_unreachable" }, { status: 502, headers: { "X-SC-Error": "upstream_unreachable" } });
+  const rawParams = Object.fromEntries(new URL(req.url).searchParams);
+  const parsed = catalogQuery.cliente.safeParse(rawParams);
+  if (!parsed.success) {
+    return fail(400, "invalid_parameters");
   }
 
-  let data: unknown;
-  try {
-    data = await res.json();
-  } catch {
-    const code = res.headers.get("x-sc-error") ?? "upstream_bad_response";
-    return NextResponse.json({ error: code }, { status: 502, headers: { "X-SC-Error": code } });
+  const upstream = await scConsultarCliente(parsed.data, "/api/consultar-cliente");
+  if (!upstream.ok) {
+    return fail(upstream.status, upstream.code);
   }
-  const scError = res.headers.get("x-sc-error");
-  return NextResponse.json(data, {
-    status: res.status,
-    headers: { "Cache-Control": "no-store", ...(scError ? { "X-SC-Error": scError } : {}) },
-  });
+
+  return json(upstream.data, upstream.status);
 }
+
+export function POST() {
+  return fail(405, "method_not_allowed", { Allow: "GET" });
+}
+export const PUT = POST;
+export const DELETE = POST;
+export const PATCH = POST;

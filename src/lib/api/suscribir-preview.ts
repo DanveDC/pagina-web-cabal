@@ -1,7 +1,7 @@
 // Builds the exact body the server proxy would send to Seguros Caracas'
 // `suscribir` for a validated client payload. Mirrors the injection done in
-// src/app/api/seguros-caracas/[...path]/route.ts: broker credentials are added
-// server-side, so here they are shown as explicit placeholders.
+// src/lib/api/sc-upstream.ts: broker credentials are added server-side, so here
+// they are shown as explicit placeholders.
 
 import type { SuscribirRequest } from "@/types/seguros-caracas";
 

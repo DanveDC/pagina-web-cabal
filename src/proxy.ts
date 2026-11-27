@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   ACCESS_COOKIE,
+  ACCESS_FAIL_LIMIT,
+  ACCESS_FAIL_WINDOW_MS,
   ACCESS_MAX_AGE_SEC,
   ACCESS_PARAM,
   accessToken,
   protectedKind,
   safeEqual,
 } from "@/lib/security/access-gate";
+import { resolveClientIp } from "@/lib/security/client-ip";
+import { checkRateLimit, rateLimit } from "@/lib/security/rate-limit-core";
 
 // ─── Per-request Content-Security-Policy with a fresh nonce ─────────────────
 // Static security headers live in next.config.ts. CSP lives here because the
@@ -24,8 +28,23 @@ export async function proxy(request: NextRequest) {
     const expected = await accessToken(accessKey);
     const supplied = request.nextUrl.searchParams.get(ACCESS_PARAM);
     if (kind === "page" && supplied !== null) {
+      const ip = resolveClientIp(request.headers, process.env.IP_HEADER);
+      const failKey = `ACCESS:fail:${ip}`;
+      const preCheck = checkRateLimit(failKey, ACCESS_FAIL_LIMIT);
+      if (!preCheck.ok) {
+        return new NextResponse("Demasiados intentos de acceso. Intente más tarde.", {
+          status: 429,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Retry-After": String(preCheck.retryAfterSec),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        });
+      }
+
       // Valid key → set cookie and redirect to the clean URL (key out of the address bar).
-      if (safeEqual(supplied, accessKey)) {
+      if (await safeEqual(supplied, accessKey)) {
         const clean = request.nextUrl.clone();
         clean.searchParams.delete(ACCESS_PARAM);
         const res = NextResponse.redirect(clean, 303);
@@ -40,11 +59,28 @@ export async function proxy(request: NextRequest) {
         res.headers.set("Referrer-Policy", "no-referrer");
         return res;
       }
+
+      // Record failed attempt to deter brute-force probing of EMITIR_ACCESS_KEY.
+      const failed = rateLimit(failKey, ACCESS_FAIL_LIMIT, ACCESS_FAIL_WINDOW_MS);
+      if (!failed.ok) {
+        return new NextResponse("Demasiados intentos de acceso. Intente más tarde.", {
+          status: 429,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Retry-After": String(failed.retryAfterSec),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        });
+      }
     }
     const cookie = request.cookies.get(ACCESS_COOKIE)?.value ?? "";
-    if (!safeEqual(cookie, expected)) {
+    if (!(await safeEqual(cookie, expected))) {
       if (kind === "api") {
-        return NextResponse.json({ error: "access_restricted" }, { status: 401 });
+        return NextResponse.json(
+          { error: "access_restricted" },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
       }
       // Render the restricted notice in place of the module (same CSP/nonce flow).
       const url = request.nextUrl.clone();
@@ -54,6 +90,7 @@ export async function proxy(request: NextRequest) {
       const res = NextResponse.rewrite(url, { request: { headers: h.req } });
       res.headers.set("content-security-policy", h.csp);
       res.headers.set("Cache-Control", "no-store");
+      res.headers.set("Referrer-Policy", "no-referrer");
       return res;
     }
   }

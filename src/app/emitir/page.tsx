@@ -1,10 +1,21 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef, type CSSProperties, type DragEvent } from "react";
 import Link from "next/link";
 import { segurosCaracasClient } from "@/lib/api/seguros-caracas";
 import { segurosCaracasDemoClient, DEMO_CLIENTE_CEDULA } from "@/lib/api/seguros-caracas-demo";
 import { buildUpstreamPreview } from "@/lib/api/suscribir-preview";
+import {
+  buildIntakeMetadata,
+  type IntakeMetadata,
+  type IntakeSyncResult,
+} from "@/lib/api/intake-sync-core";
+import {
+  CEDULA_DEFAULT_MAX_BYTES,
+  formatBytes,
+  validateCedulaFileClient,
+  type CedulaValidationOk,
+} from "@/lib/security/document-validation";
 import { EnvBanner } from "@/components/sc/env-banner";
 import { DemoBanner } from "@/components/sc/demo-banner";
 import { normalizeCliente } from "@/lib/api/sc-cliente";
@@ -84,6 +95,21 @@ const ShieldIcon = () => (
     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
   </svg>
 );
+const DocumentIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="16" y1="13" x2="8" y2="13" />
+    <line x1="16" y1="17" x2="8" y2="17" />
+  </svg>
+);
+const UploadIcon = () => (
+  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="17 8 12 3 7 8" />
+    <line x1="12" y1="3" x2="12" y2="15" />
+  </svg>
+);
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -92,7 +118,8 @@ const STEPS = [
   { id: 2, label: "Inmueble" },
   { id: 3, label: "Asegurado" },
   { id: 4, label: "Tomador" },
-  { id: 5, label: "Confirmar" },
+  { id: 5, label: "Cédula" },
+  { id: 6, label: "Confirmar" },
 ];
 
 const INMUEBLE_EMPTY: HogarFormState["inmueble"] = {
@@ -528,14 +555,25 @@ function PersonaForm({
 }) {
   const [lookingUp, setLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState("");
+  const [lookupToken, setLookupToken] = useState("");
+  const [lookupReset, setLookupReset] = useState(0);
+  const lookupCaptchaRequired = Boolean(TURNSTILE_SITE_KEY) && SC_ENABLED && !SC_DEMO;
 
   const lookup = async () => {
     setLookupError("");
     const check = checkClienteQuery(data.nacionalidad, data.cedulaRif);
     if (!check.ok) { setLookupError(check.reason); return; }
+    if (lookupCaptchaRequired && !lookupToken) {
+      setLookupError("Complete la verificación de seguridad (antibots) antes de buscar el cliente.");
+      return;
+    }
+    const tokenToSend = lookupToken;
+    if (lookupCaptchaRequired) setLookupToken("");
     setLookingUp(true);
     try {
-      const r = await scClient.getCliente(data.nacionalidad, data.cedulaRif);
+      const r = await scClient.getCliente(data.nacionalidad, data.cedulaRif, {
+        ...(tokenToSend ? { turnstileToken: tokenToSend } : {}),
+      });
       if (r.ok && "cliente" in r.data && (r.data as { cliente?: unknown }).cliente) {
         // Real sasweb-test shape differs from the spec; normalizeCliente accepts both.
         const found = normalizeCliente((r.data as { cliente: unknown }).cliente);
@@ -549,13 +587,16 @@ function PersonaForm({
       }
     } catch {
       setLookupError("Error al consultar el cliente.");
+    } finally {
+      if (lookupCaptchaRequired) setLookupReset((n) => n + 1);
+      setLookingUp(false);
     }
-    setLookingUp(false);
   };
 
   const set = (k: keyof PersonaFormState, v: string) => onChange(k, sanitizePersonaField(k, v));
 
   const jurídica = data.nacionalidad === "J" || data.nacionalidad === "G";
+  const lookupDisabled = lookingUp || (lookupCaptchaRequired && !lookupToken);
 
   return (
     <div>
@@ -578,17 +619,28 @@ function PersonaForm({
           <TextInput value={data.cedulaRif} onChange={(v) => set("cedulaRif", v)} placeholder="12345678" />
         </Field>
         <div style={{ marginBottom: "20px" }}>
-          <button onClick={lookup} disabled={lookingUp} style={{
+          <button onClick={lookup} disabled={lookupDisabled} style={{
             display: "inline-flex", alignItems: "center", gap: "6px",
             padding: "10px 16px", borderRadius: "4px", fontSize: "13px", fontWeight: 600,
-            backgroundColor: "#C2A378", color: "#fff", border: "none",
-            cursor: lookingUp ? "wait" : "pointer",
+            backgroundColor: lookupDisabled ? "#7a6d74" : "#C2A378", color: "#fff", border: "none",
+            cursor: lookingUp ? "wait" : lookupDisabled ? "not-allowed" : "pointer",
             whiteSpace: "nowrap",
           }}>
             <SearchIcon /> {lookingUp ? "Buscando…" : "Buscar cliente"}
           </button>
         </div>
       </div>
+      {lookupCaptchaRequired && (
+        <div style={{ marginTop: "-8px", marginBottom: "16px" }}>
+          <Label>Verificación de seguridad para consulta</Label>
+          <Turnstile
+            siteKey={TURNSTILE_SITE_KEY}
+            action="consultar_cliente"
+            onToken={setLookupToken}
+            resetSignal={lookupReset}
+          />
+        </div>
+      )}
       {lookupError && <p style={{ fontSize: "12px", color: "#DC2626", marginTop: "-12px", marginBottom: "16px" }}>{lookupError}</p>}
       {SC_DEMO && (
         <p style={{ fontSize: "12px", color: "#1E3A8A", marginTop: lookupError ? "0" : "-12px", marginBottom: "16px" }}>
@@ -731,7 +783,298 @@ function StepTomador({ asegurado, onNext, onBack }: { asegurado: PersonaFormStat
   );
 }
 
-// ─── Step 5: Confirmación y Emisión ─────────────────────────────────────────
+// ─── StrictMode-safe local image preview (no URL leaks, no setState in effect) ─
+
+function FileImagePreview({
+  file,
+  alt,
+  style,
+}: {
+  file: File;
+  alt: string;
+  style: CSSProperties;
+}) {
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  useEffect(() => {
+    const el = imgRef.current;
+    if (!el) return;
+    const url = URL.createObjectURL(file);
+    el.src = url;
+    return () => {
+      el.removeAttribute("src");
+      URL.revokeObjectURL(url);
+    };
+  }, [file]);
+
+  /* eslint-disable-next-line @next/next/no-img-element -- local blob: File preview cannot use next/image optimization */
+  return <img ref={imgRef} alt={alt} style={style} />;
+}
+
+// ─── Step 5: Documento de Identidad (Cédula — obligatorio) ──────────────────
+
+function StepCedula({
+  initialFile,
+  initialMeta,
+  onNext,
+  onBack,
+}: {
+  initialFile: File | null;
+  initialMeta: CedulaValidationOk | null;
+  onNext: (file: File, meta: CedulaValidationOk) => void;
+  onBack: () => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(initialFile);
+  const [meta, setMeta] = useState<CedulaValidationOk | null>(initialMeta);
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  const processFile = async (candidate: File | null | undefined) => {
+    if (!candidate) return;
+    setError("");
+    setChecking(true);
+    try {
+      const check = await validateCedulaFileClient(candidate, CEDULA_DEFAULT_MAX_BYTES);
+      if (!check.ok) {
+        setFile(null);
+        setMeta(null);
+        setError(check.message);
+        return;
+      }
+      setFile(candidate);
+      setMeta(check);
+    } catch {
+      setFile(null);
+      setMeta(null);
+      setError("No se pudo leer el archivo seleccionado. Intente nuevamente.");
+    } finally {
+      setChecking(false);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    void processFile(e.dataTransfer.files?.[0]);
+  };
+
+  const clearFile = () => {
+    setFile(null);
+    setMeta(null);
+    setError("");
+    if (inputRef.current) inputRef.current.value = "";
+  };
+
+  const handleNext = () => {
+    if (!file || !meta) {
+      setError("Debe adjuntar una imagen o PDF válido de la cédula de identidad para continuar.");
+      return;
+    }
+    onNext(file, meta);
+  };
+
+  const canContinue = Boolean(file && meta) && !checking;
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "8px", color: "#3A1335" }}>
+        <DocumentIcon />
+        <h2 style={{ fontFamily: "var(--font-display, Georgia, serif)", fontSize: "22px", fontWeight: 700, color: "#3A1335" }}>
+          Cédula de identidad del asegurado
+        </h2>
+      </div>
+      <p style={{ fontSize: "14px", color: "#7a6d74", lineHeight: 1.6, marginBottom: "24px" }}>
+        Adjunte una foto nítida y legible (o archivo PDF) de la cédula de identidad del asegurado.
+        Formatos permitidos: <strong>JPG, PNG o PDF</strong> (máximo 10 MB). Este documento es
+        obligatorio y será verificado por un asesor de Cabal tras la emisión de la póliza.
+      </p>
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/jpeg,image/png,application/pdf,.jpg,.jpeg,.png,.pdf"
+        onChange={(e) => {
+          void processFile(e.target.files?.[0]);
+        }}
+        style={{ display: "none" }}
+      />
+
+      {!file || !meta ? (
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label="Seleccionar o arrastrar archivo de cédula"
+          onClick={() => inputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              inputRef.current?.click();
+            }
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          style={{
+            border: `2px dashed ${dragging ? "#3A1335" : "#d2c2cb"}`,
+            borderRadius: "8px",
+            padding: "36px 24px",
+            textAlign: "center",
+            backgroundColor: dragging ? "#f5ebef" : "#fff7f9",
+            cursor: checking ? "wait" : "pointer",
+            transition: "all 150ms ease",
+            marginBottom: "20px",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: "56px", height: "56px", borderRadius: "50%", backgroundColor: "#f5ebef", color: "#3A1335", marginBottom: "12px" }}>
+            <UploadIcon />
+          </div>
+          <div style={{ fontSize: "15px", fontWeight: 600, color: "#3A1335", marginBottom: "6px" }}>
+            {checking ? "Validando documento…" : "Haga clic para subir o arrastre su cédula aquí"}
+          </div>
+          <div style={{ fontSize: "12.5px", color: "#7a6d74" }}>
+            En móvil puede tomar una foto directamente o elegir desde su galería · JPG, PNG o PDF · máx. 10 MB
+          </div>
+        </div>
+      ) : (
+        <div style={{ border: "1.5px solid #d2c2cb", borderRadius: "8px", padding: "20px", backgroundColor: "#f5ebef", marginBottom: "20px" }}>
+          <div style={{ display: "flex", gap: "18px", alignItems: "center", flexWrap: "wrap" }}>
+            {meta.mimeType !== "application/pdf" ? (
+              <FileImagePreview
+                file={file}
+                alt="Vista previa de la cédula adjunta"
+                style={{
+                  width: "140px",
+                  height: "96px",
+                  objectFit: "cover",
+                  borderRadius: "6px",
+                  border: "1px solid #d2c2cb",
+                  backgroundColor: "#fff",
+                }}
+              />
+            ) : (
+              <div style={{
+                width: "96px",
+                height: "96px",
+                borderRadius: "6px",
+                border: "1px solid #d2c2cb",
+                backgroundColor: "#fff",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "6px",
+                color: "#3A1335",
+              }}>
+                <DocumentIcon />
+                <span style={{ fontSize: "11px", fontWeight: 700, letterSpacing: "0.08em" }}>PDF</span>
+              </div>
+            )}
+
+            <div style={{ flex: 1, minWidth: "200px" }}>
+              <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#059669", marginBottom: "4px" }}>
+                Documento validado
+              </div>
+              <div style={{ fontSize: "14px", fontWeight: 600, color: "#1f1a1d", wordBreak: "break-word" }}>
+                {meta.nombreOriginal}
+              </div>
+              <div style={{ fontSize: "12.5px", color: "#7a6d74", marginTop: "2px" }}>
+                {meta.extension.toUpperCase()} · {formatBytes(meta.sizeBytes)}
+              </div>
+              <div style={{ display: "flex", gap: "10px", marginTop: "12px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  onClick={() => inputRef.current?.click()}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: "4px",
+                    fontSize: "13px",
+                    fontWeight: 600,
+                    backgroundColor: "#fff",
+                    color: "#3A1335",
+                    border: "1.5px solid #3A1335",
+                    cursor: "pointer",
+                  }}
+                >
+                  Cambiar archivo
+                </button>
+                <button
+                  type="button"
+                  onClick={clearFile}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: "4px",
+                    fontSize: "13px",
+                    fontWeight: 600,
+                    backgroundColor: "transparent",
+                    color: "#DC2626",
+                    border: "1.5px solid #fecaca",
+                    cursor: "pointer",
+                  }}
+                >
+                  Quitar
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" style={{ padding: "12px 16px", backgroundColor: "#fef2f2", border: "1px solid #fecaca", borderRadius: "6px", color: "#DC2626", fontSize: "13.5px", marginBottom: "20px" }}>
+          {error}
+        </div>
+      )}
+
+      <div style={{ display: "flex", justifyContent: "space-between", marginTop: "8px" }}>
+        <button onClick={onBack} style={{ display: "inline-flex", alignItems: "center", gap: "6px", padding: "11px 20px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, backgroundColor: "transparent", color: "#3A1335", border: "1.5px solid #3A1335", cursor: "pointer" }}>
+          <ArrowLeftIcon /> Atrás
+        </button>
+        <button
+          onClick={handleNext}
+          disabled={!canContinue}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "8px",
+            padding: "11px 24px",
+            borderRadius: "4px",
+            fontSize: "14px",
+            fontWeight: 600,
+            backgroundColor: canContinue ? "#3A1335" : "#d2c2cb",
+            color: "#fff",
+            border: "none",
+            cursor: canContinue ? "pointer" : "not-allowed",
+            transition: "background-color 140ms ease",
+          }}
+        >
+          Continuar a Confirmar <ArrowRightIcon />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Step 6: Confirmación y Emisión ─────────────────────────────────────────
+
+function parseRevisionStatus(data: unknown): IntakeSyncResult | null {
+  if (!data || typeof data !== "object" || !("revision" in data)) return null;
+  const rev = (data as { revision?: unknown }).revision;
+  if (!rev || typeof rev !== "object") return null;
+  const estado = (rev as { estado?: unknown }).estado;
+  if (estado === "enviado") {
+    const id = (rev as { id?: unknown }).id;
+    return typeof id === "string" && id.trim() ? { estado: "enviado", id: id.trim() } : { estado: "enviado" };
+  }
+  if (estado === "pendiente_reintento") return { estado: "pendiente_reintento" };
+  if (estado === "deshabilitado") return { estado: "deshabilitado" };
+  return null;
+}
 
 function SummaryRow({ label, value }: { label: string; value: string }) {
   return (
@@ -742,8 +1085,13 @@ function SummaryRow({ label, value }: { label: string; value: string }) {
   );
 }
 
+type DemoPreviewBundle = {
+  suscribir: ReturnType<typeof buildUpstreamPreview>;
+  revision: IntakeMetadata;
+};
+
 function StepConfirmar({
-  plan, freq, inmueble, asegurado, tomador, tomadorIgual, onBack,
+  plan, freq, inmueble, asegurado, tomador, tomadorIgual, cedulaFile, cedulaMeta, onEditCedula, onBack,
 }: {
   plan: Propuesta;
   freq: FrecuenciaPago;
@@ -751,21 +1099,29 @@ function StepConfirmar({
   asegurado: PersonaFormState;
   tomador: PersonaFormState;
   tomadorIgual: boolean;
+  cedulaFile: File | null;
+  cedulaMeta: CedulaValidationOk | null;
+  onEditCedula: () => void;
   onBack: () => void;
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [poliza, setPoliza] = useState<Poliza | null>(null);
+  const [revision, setRevision] = useState<IntakeSyncResult | null>(null);
   const [emittedAt, setEmittedAt] = useState<Date | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [manualCopyText, setManualCopyText] = useState("");
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaReset, setCaptchaReset] = useState(0);
-  const [preview, setPreview] = useState<ReturnType<typeof buildUpstreamPreview> | null>(null);
-  const captchaRequired = Boolean(TURNSTILE_SITE_KEY);
+  const [preview, setPreview] = useState<DemoPreviewBundle | null>(null);
+  const captchaRequired = Boolean(TURNSTILE_SITE_KEY) && SC_ENABLED && !SC_DEMO;
 
   const emitir = async () => {
     setError("");
+    if (!cedulaFile || !cedulaMeta) {
+      setError("Debe adjuntar una imagen o PDF válido de la cédula antes de emitir.");
+      return;
+    }
     const result = buildSuscribirPayload(
       { inmueble, asegurado, tomadorIgualAsegurado: tomadorIgual, tomador },
       { cdOpcion: plan.cdOpcion, cdMoneda: plan.cdMoneda, frPago: freq.cdFrPago }
@@ -779,21 +1135,48 @@ function StepConfirmar({
       return;
     }
     if (SC_DEMO) {
-      // Demo: show the exact body the server would send to Seguros Caracas.
-      setPreview(buildUpstreamPreview(result.payload));
+      // Demo: show the exact body for SC plus the revision metadata that would
+      // go to Cabal's internal review queue once live in production.
+      const suscribirPreview = buildUpstreamPreview(result.payload);
+      const pedido = result.payload.pedido;
+      const revisionPreview = buildIntakeMetadata({
+        ambiente: SC_AMBIENTE,
+        emitidoEn: new Date().toISOString(),
+        poliza: { cdRamo: 87, cdSucursal: 1, nuPoliza: 0, nuRecibo: 0 },
+        pedido: {
+          cdOpcion: pedido.cdOpcion,
+          cdMoneda: pedido.cdMoneda as "01" | "02",
+          ...(pedido.cdMonedaPago ? { cdMonedaPago: pedido.cdMonedaPago as "01" | "02" } : {}),
+          frPago: pedido.frPago as "A" | "S" | "C" | "T",
+          hogar: pedido.hogar,
+          asegurado: pedido.asegurado as IntakeMetadata["pedido"]["asegurado"],
+          tomador: pedido.tomador as IntakeMetadata["pedido"]["tomador"],
+        },
+        documento: {
+          extension: cedulaMeta.extension,
+          mimeType: cedulaMeta.mimeType,
+          sizeBytes: cedulaMeta.sizeBytes,
+          sha256: "<calculado en el servidor al emitir>",
+          nombreOriginal: cedulaMeta.nombreOriginal,
+        },
+      });
+      setPreview({ suscribir: suscribirPreview, revision: revisionPreview });
       setCopyState("idle");
       setManualCopyText("");
       return;
     }
+    const tokenToSend = captchaToken;
+    if (captchaRequired) setCaptchaToken("");
     setSubmitting(true);
     try {
+      const formData = new FormData();
+      formData.append("payload", JSON.stringify(result.payload));
+      formData.append("cedula", cedulaFile);
       const res = await fetch("/api/emitir/hogar", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(captchaToken ? { "x-turnstile-token": captchaToken } : {}),
-        },
-        body: JSON.stringify(result.payload),
+        credentials: "same-origin",
+        headers: tokenToSend ? { "x-turnstile-token": tokenToSend } : undefined,
+        body: formData,
       });
       let data: unknown;
       try {
@@ -806,10 +1189,15 @@ function StepConfirmar({
       if (res.ok && outcome.ok) {
         setEmittedAt(new Date());
         setPoliza(outcome.poliza);
+        setRevision(parseRevisionStatus(data));
       } else if (!outcome.ok) {
         // A 5xx body may be replaced by DigitalOcean: the code also travels in X-SC-Error.
         const hdr = data === undefined ? res.headers.get("x-sc-error") : null;
-        setError(outcome.deError || describeScError(hdr ?? outcome.code));
+        const serverMsg =
+          data && typeof data === "object" && typeof (data as { message?: unknown }).message === "string"
+            ? (data as { message: string }).message
+            : "";
+        setError(outcome.deError || serverMsg || describeScError(hdr ?? outcome.code));
       } else {
         setError(describeScError("invalid_response"));
       }
@@ -823,7 +1211,7 @@ function StepConfirmar({
 
   const copiar = async () => {
     const text = preview
-      ? JSON.stringify(preview, null, 2)
+      ? JSON.stringify(preview.suscribir, null, 2)
       : poliza && emittedAt
         ? formatPolizaText(poliza, emittedAt, SC_AMBIENTE)
         : "";
@@ -863,7 +1251,7 @@ function StepConfirmar({
         </h2>
       </div>
       <p style={{ fontSize: "14px", color: "#4e444b", lineHeight: 1.6, marginBottom: "8px" }}>
-        Todos los datos pasaron las validaciones. Este es el JSON exacto que el servidor de Cabal enviaría por POST al servicio{" "}
+        Todos los datos y la cédula adjunta pasaron las validaciones. Este es el JSON exacto que el servidor de Cabal enviaría por POST al servicio{" "}
         <code style={{ fontSize: "13px", backgroundColor: "#f5ebef", padding: "1px 6px", borderRadius: "4px" }}>/hogarswservicios/hogarsw/suscribir</code>{" "}
         de Seguros Caracas.
       </p>
@@ -873,10 +1261,25 @@ function StepConfirmar({
 
       <pre
         aria-label="JSON de la solicitud suscribir"
-        style={{ backgroundColor: "#1f1a1d", color: "#f5ebef", fontSize: "12.5px", lineHeight: 1.55, padding: "20px", borderRadius: "8px", overflowX: "auto", maxHeight: "560px", marginBottom: "16px", whiteSpace: "pre" }}
+        style={{ backgroundColor: "#1f1a1d", color: "#f5ebef", fontSize: "12.5px", lineHeight: 1.55, padding: "20px", borderRadius: "8px", overflowX: "auto", maxHeight: "420px", marginBottom: "20px", whiteSpace: "pre" }}
       >
-        {JSON.stringify(preview, null, 2)}
+        {JSON.stringify(preview.suscribir, null, 2)}
       </pre>
+
+      <div style={{ marginBottom: "20px" }}>
+        <div style={{ fontSize: "12px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#3A1335", marginBottom: "6px" }}>
+          Metadatos de revisión interna (oficina Cabal — deshabilitado en pruebas/demo)
+        </div>
+        <p style={{ fontSize: "12.5px", color: "#7a6d74", lineHeight: 1.5, marginBottom: "10px" }}>
+          En producción con sincronización activa, tras la confirmación de Seguros Caracas se enviará este sobre JSON junto al archivo binario de la cédula a la cola de revisión interna.
+        </p>
+        <pre
+          aria-label="JSON de metadatos para revisión interna"
+          style={{ backgroundColor: "#2b2328", color: "#f5ebef", fontSize: "12px", lineHeight: 1.5, padding: "16px", borderRadius: "8px", overflowX: "auto", maxHeight: "300px", whiteSpace: "pre" }}
+        >
+          {JSON.stringify(preview.revision, null, 2)}
+        </pre>
+      </div>
 
       <div style={{ marginBottom: "24px" }}>
         <button onClick={copiar} style={{ display: "inline-flex", alignItems: "center", gap: "8px", padding: "10px 20px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, backgroundColor: "transparent", color: "#3A1335", border: "1.5px solid #3A1335", cursor: "pointer" }}>
@@ -909,20 +1312,33 @@ function StepConfirmar({
         <CheckCircleIcon />
       </div>
       <h2 style={{ fontFamily: "var(--font-display, Georgia, serif)", fontSize: "26px", fontWeight: 700, color: "#3A1335", marginBottom: "8px" }}>¡Póliza emitida exitosamente!</h2>
-      <p style={{ fontSize: "14px", color: "#7a6d74", marginBottom: "32px" }}>La póliza HOGAR ha sido generada en Seguros Caracas.</p>
+      <p style={{ fontSize: "14px", color: "#7a6d74", marginBottom: "24px" }}>La póliza HOGAR ha sido generada en Seguros Caracas.</p>
 
-      <div style={{ display: "inline-grid", gridTemplateColumns: "1fr 1fr", gap: "16px", textAlign: "left", backgroundColor: "#f5ebef", borderRadius: "8px", padding: "24px", marginBottom: "32px" }}>
-        {[
-          ["Ramo", String(poliza.cdRamo)],
-          ["Sucursal", String(poliza.cdSucursal)],
-          ["N° de Póliza", String(poliza.nuPoliza)],
-          ["N° de Recibo", String(poliza.nuRecibo)],
-        ].map(([k, v]) => (
-          <div key={k}>
-            <div style={{ fontSize: "11px", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em", color: "#7a6d74" }}>{k}</div>
-            <div style={{ fontSize: "20px", fontWeight: 700, color: "#3A1335" }}>{v}</div>
-          </div>
-        ))}
+      {revision?.estado === "enviado" && (
+        <div style={{ display: "inline-block", padding: "8px 16px", borderRadius: "999px", backgroundColor: "#ecfdf5", border: "1px solid #a7f3d0", color: "#065f46", fontSize: "13px", fontWeight: 600, marginBottom: "24px" }}>
+          Cédula enviada a revisión interna{revision.id ? ` (Ref. ${revision.id})` : ""}
+        </div>
+      )}
+      {revision?.estado === "pendiente_reintento" && (
+        <div style={{ display: "inline-block", padding: "8px 16px", borderRadius: "999px", backgroundColor: "#fffbeb", border: "1px solid #fde68a", color: "#92400e", fontSize: "13px", fontWeight: 600, marginBottom: "24px" }}>
+          Póliza emitida — documento en espera de sincronización con oficina
+        </div>
+      )}
+
+      <div>
+        <div style={{ display: "inline-grid", gridTemplateColumns: "1fr 1fr", gap: "16px", textAlign: "left", backgroundColor: "#f5ebef", borderRadius: "8px", padding: "24px", marginBottom: "32px" }}>
+          {[
+            ["Ramo", String(poliza.cdRamo)],
+            ["Sucursal", String(poliza.cdSucursal)],
+            ["N° de Póliza", String(poliza.nuPoliza)],
+            ["N° de Recibo", String(poliza.nuRecibo)],
+          ].map(([k, v]) => (
+            <div key={k}>
+              <div style={{ fontSize: "11px", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em", color: "#7a6d74" }}>{k}</div>
+              <div style={{ fontSize: "20px", fontWeight: 700, color: "#3A1335" }}>{v}</div>
+            </div>
+          ))}
+        </div>
       </div>
 
       {emittedAt && (() => {
@@ -958,6 +1374,8 @@ function StepConfirmar({
       </button>
     </div>
   );
+
+  const submitDisabled = submitting || !cedulaFile || !cedulaMeta || (captchaRequired && !captchaToken);
 
   return (
     <div>
@@ -1011,6 +1429,55 @@ function StepConfirmar({
               </>
           }
         </div>
+
+        {/* Cédula adjunta */}
+        <div style={{ gridColumn: "1 / -1", backgroundColor: "#f5ebef", borderRadius: "8px", padding: "20px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
+            {cedulaFile && cedulaMeta && cedulaMeta.mimeType !== "application/pdf" ? (
+              <FileImagePreview
+                file={cedulaFile}
+                alt="Miniatura de la cédula adjunta"
+                style={{ width: "64px", height: "44px", objectFit: "cover", borderRadius: "4px", border: "1px solid #d2c2cb", backgroundColor: "#fff" }}
+              />
+            ) : cedulaMeta?.mimeType === "application/pdf" ? (
+              <div style={{ width: "48px", height: "44px", borderRadius: "4px", border: "1px solid #d2c2cb", backgroundColor: "#fff", display: "flex", alignItems: "center", justifyContent: "center", color: "#3A1335", fontSize: "11px", fontWeight: 700 }}>
+                PDF
+              </div>
+            ) : null}
+            <div>
+              <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#C2A378", marginBottom: "2px" }}>
+                Cédula de identidad adjunta
+              </div>
+              {cedulaMeta ? (
+                <div style={{ fontSize: "13px", fontWeight: 600, color: "#1f1a1d" }}>
+                  {cedulaMeta.nombreOriginal}{" "}
+                  <span style={{ fontWeight: 400, color: "#7a6d74" }}>
+                    ({cedulaMeta.extension.toUpperCase()} · {formatBytes(cedulaMeta.sizeBytes)})
+                  </span>
+                </div>
+              ) : (
+                <div style={{ fontSize: "13px", color: "#DC2626" }}>Sin documento adjunto</div>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onEditCedula}
+            disabled={submitting}
+            style={{
+              padding: "7px 14px",
+              borderRadius: "4px",
+              fontSize: "13px",
+              fontWeight: 600,
+              backgroundColor: "#fff",
+              color: "#3A1335",
+              border: "1.5px solid #3A1335",
+              cursor: submitting ? "not-allowed" : "pointer",
+            }}
+          >
+            Cambiar
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -1022,7 +1489,12 @@ function StepConfirmar({
       {captchaRequired && (
         <div style={{ marginBottom: "20px" }}>
           <Label>Verificación de seguridad</Label>
-          <Turnstile siteKey={TURNSTILE_SITE_KEY} onToken={setCaptchaToken} resetSignal={captchaReset} />
+          <Turnstile
+            siteKey={TURNSTILE_SITE_KEY}
+            action="emitir_hogar"
+            onToken={setCaptchaToken}
+            resetSignal={captchaReset}
+          />
         </div>
       )}
 
@@ -1036,11 +1508,11 @@ function StepConfirmar({
         <button onClick={onBack} disabled={submitting} style={{ display: "inline-flex", alignItems: "center", gap: "6px", padding: "11px 20px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, backgroundColor: "transparent", color: "#3A1335", border: "1.5px solid #3A1335", cursor: "pointer" }}>
           <ArrowLeftIcon /> Atrás
         </button>
-        <button onClick={emitir} disabled={submitting || (captchaRequired && !captchaToken)} style={{
+        <button onClick={emitir} disabled={submitDisabled} style={{
           display: "inline-flex", alignItems: "center", gap: "8px",
           padding: "11px 28px", borderRadius: "4px", fontSize: "14px", fontWeight: 700,
-          backgroundColor: submitting || (captchaRequired && !captchaToken) ? "#7a6d74" : "#C2A378",
-          color: "#fff", border: "none", cursor: submitting ? "wait" : "pointer",
+          backgroundColor: submitDisabled ? "#7a6d74" : "#C2A378",
+          color: "#fff", border: "none", cursor: submitting ? "wait" : submitDisabled ? "not-allowed" : "pointer",
           transition: "background-color 140ms ease",
         }}>
           {submitting ? "Emitiendo póliza…" : SC_DEMO ? "Validar y ver JSON" : "Emitir póliza"} {!submitting && <ArrowRightIcon />}
@@ -1060,6 +1532,8 @@ export default function EmitirPage() {
   const [asegurado, setAsegurado] = useState<PersonaFormState | null>(null);
   const [tomador, setTomador] = useState<PersonaFormState | null>(null);
   const [tomadorIgual, setTomadorIgual] = useState(true);
+  const [cedulaFile, setCedulaFile] = useState<File | null>(null);
+  const [cedulaMeta, setCedulaMeta] = useState<CedulaValidationOk | null>(null);
 
   if (!SC_ENABLED && !SC_DEMO) return (
     <div style={{ minHeight: "100dvh", backgroundColor: "#fff7f9" }}>
@@ -1072,6 +1546,7 @@ export default function EmitirPage() {
           "Inmueble (consultarListasIniciales / consultarCiudades / consultarSectores)",
           "Asegurado (consultarCliente)",
           "Tomador",
+          "Cédula (documento de identidad)",
           "Confirmar (suscribir)",
         ]}
       />
@@ -1118,11 +1593,21 @@ export default function EmitirPage() {
               onBack={() => setStep(3)}
             />
           )}
-          {step === 5 && plan && freq && inmueble && asegurado && tomador && (
+          {step === 5 && (
+            <StepCedula
+              initialFile={cedulaFile}
+              initialMeta={cedulaMeta}
+              onNext={(f, m) => { setCedulaFile(f); setCedulaMeta(m); setStep(6); }}
+              onBack={() => setStep(4)}
+            />
+          )}
+          {step === 6 && plan && freq && inmueble && asegurado && tomador && cedulaFile && cedulaMeta && (
             <StepConfirmar
               plan={plan} freq={freq} inmueble={inmueble}
               asegurado={asegurado} tomador={tomador} tomadorIgual={tomadorIgual}
-              onBack={() => setStep(4)}
+              cedulaFile={cedulaFile} cedulaMeta={cedulaMeta}
+              onEditCedula={() => setStep(5)}
+              onBack={() => setStep(5)}
             />
           )}
         </div>

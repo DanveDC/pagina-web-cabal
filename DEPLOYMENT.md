@@ -25,11 +25,15 @@ The app ships as a **standalone Next.js server** in a hardened container
    | `SC_CONVENIO` | *(from Seguros Caracas)* | secret |
    | `SC_PROXY_TOKEN` | `openssl rand -hex 32` | secret; required for `suscribir`/`cliente` |
    | `ALLOWED_ORIGINS` | `https://cabalasesores.com,https://www.cabalasesores.com` | **required in prod** |
+   | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile keys | **required in prod** when `SC_PROXY_ENABLED=true` (fail-closed 503) |
+   | `IP_HEADER` | `do-connecting-ip` (default on App Platform) | trusted proxy IP header; empty `""` = fail-safe single bucket |
    | `RL_CATALOG_MAX` / `RL_SENSITIVE_MAX` / `RL_WINDOW_MS` | defaults `60` / `10` / `60000` | optional |
 
 4. Add the custom domain in App Platform; it provisions TLS automatically.
 5. Redeploy. App Platform sits behind its own proxy that sets
-   `X-Forwarded-For` — the rate limiter and origin check use it.
+   `do-connecting-ip` (configured via `IP_HEADER`, default `do-connecting-ip`) —
+   the rate limiter reads strictly from `IP_HEADER` without falling back to
+   spoofable headers.
 
 `NEXT_PUBLIC_SC_ENABLED` is compiled into the client bundle, so changing it
 requires a **rebuild** (redeploy), not just a restart. The same applies to

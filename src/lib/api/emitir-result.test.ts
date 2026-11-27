@@ -109,6 +109,10 @@ test("describeScError maps known codes to Spanish without raw code", () => {
     "upstream_bad_response",
     "upstream_response_too_large",
     "invalid_parameters",
+    "invalid_payload",
+    "invalid_multipart",
+    "missing_cedula",
+    "invalid_cedula",
     "invalid_json",
     "payload_too_large",
     "unsupported_media_type",
@@ -117,6 +121,7 @@ test("describeScError maps known codes to Spanish without raw code", () => {
     "aborted",
     "invalid_response",
     "sc_rejected",
+    "turnstile_not_configured",
   ];
   const seen = new Set<string>();
   for (const c of codes) {

@@ -1,6 +1,6 @@
 // ─── Seguros Caracas — HOGAR API client (browser) ──────────────────────────
-// Talks only to our own /api/seguros-caracas/* proxy. Broker credentials live
-// on the server; this module never sees or sends them.
+// Talks only to our own /api/* routes. Broker credentials live on the server;
+// this module never sees or sends them.
 
 import type {
   ListasInicialesOk,
@@ -8,8 +8,6 @@ import type {
   SectoresOk,
   PropuestasOk,
   ClienteOk,
-  SuscribirRequest,
-  SuscribirOk,
   ApiErrorResponse,
 } from "@/types/seguros-caracas";
 import {
@@ -17,7 +15,6 @@ import {
   checkSectoresQuery,
   checkClienteQuery,
 } from "@/lib/validation/seguros-caracas";
-import { suscribirBody } from "@/lib/api/seguros-caracas.schema";
 
 const BASE = "/api/seguros-caracas";
 const CLIENT_TIMEOUT_MS = 15_000;
@@ -25,6 +22,11 @@ const CLIENT_TIMEOUT_MS = 15_000;
 type Ok<T> = { ok: true; data: T };
 type Err = { ok: false; error: string; status: number; deError?: string };
 export type Result<T> = Ok<T> | Err;
+
+export interface ClienteRequestOptions {
+  signal?: AbortSignal;
+  turnstileToken?: string;
+}
 
 function errResult(status: number, error: string): Err {
   return { ok: false, status, error };
@@ -118,28 +120,16 @@ export const segurosCaracasClient = {
     return request<PropuestasOk | ApiErrorResponse>("/propuestas", { method: "GET", signal });
   },
 
-  // Routed through /api/consultar-cliente, which injects the server-side bearer
-  // token the SC proxy requires for this PII lookup (the browser has no token).
-  getCliente(nacionalidad: string, cedulaRif: string, signal?: AbortSignal) {
+  // Routed through /api/consultar-cliente (server-side SC lookup protected by
+  // Origin check, rate limit, and Cloudflare Turnstile).
+  getCliente(nacionalidad: string, cedulaRif: string, opts?: ClienteRequestOptions) {
     const q = checkClienteQuery(nacionalidad, cedulaRif);
     if (!q.ok) return Promise.resolve(errResult(0, "invalid_request"));
     return request<ClienteOk | ApiErrorResponse>(`/consultar-cliente${toQuery(q.params)}`, {
       method: "GET",
-      signal,
+      signal: opts?.signal,
+      headers: opts?.turnstileToken ? { "x-turnstile-token": opts.turnstileToken } : undefined,
       base: "/api",
-    });
-  },
-
-  suscribir(payload: SuscribirRequest, signal?: AbortSignal) {
-    // Final client-side gate: the payload must satisfy the wire schema.
-    if (!suscribirBody.safeParse(payload).success) {
-      return Promise.resolve(errResult(0, "invalid_request"));
-    }
-    return request<SuscribirOk | ApiErrorResponse>("/suscribir", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
     });
   },
 };

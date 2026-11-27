@@ -1,131 +1,258 @@
 // ─── Internal route: Emitir póliza HOGAR ────────────────────────────────────
-// The browser calls this route. This route adds the SC_PROXY_TOKEN server-side
-// and forwards to /api/seguros-caracas/suscribir. The token never reaches the
-// browser.
+// The browser calls this route with `multipart/form-data` containing `payload`
+// (JSON string) and `cedula` (mandatory ID image/PDF). It validates origin,
+// rate limits per client IP, enforces Cloudflare Turnstile (fail-closed in
+// production), validates BOTH the Zod schema and the cédula magic bytes BEFORE
+// consuming the global daily emission cap, emits directly in Seguros Caracas
+// via sc-upstream.ts, and—only after SC confirms emission—forwards the policy +
+// cédula to Cabal's internal review queue when intake sync is enabled.
 
 import { NextRequest, NextResponse } from "next/server";
 import { rateLimit, clientIp } from "@/lib/security/rate-limit";
-import { consumeDailyEmission } from "@/lib/security/daily-cap";
-import { rateLimit as rlConfig, turnstile as turnstileConfig } from "@/lib/security/env";
-import { verifyTurnstile } from "@/lib/security/turnstile";
+import { consumeDailyEmission, refundDailyEmission } from "@/lib/security/daily-cap";
+import {
+  ALLOWED_ORIGINS,
+  intakeSync as intakeConfig,
+  isProd,
+  rateLimit as rlConfig,
+  segurosCaracas,
+  turnstile as turnstileConfig,
+} from "@/lib/security/env";
+import {
+  resolveExpectedHostnames,
+  turnstileGateMode,
+  verifyTurnstile,
+} from "@/lib/security/turnstile";
 import { isAllowedOrigin } from "@/lib/security/origin";
-import { classifyEmitirResult } from "@/lib/api/emitir-result";
-
-// Internal hop to our own SC proxy over loopback (same container): never via the
-// public edge, which rewrites 5xx bodies and would route through the egress IPs.
-const SELF = `http://127.0.0.1:${process.env.PORT ?? 3000}`;
+import { CEDULA_MULTIPART_OVERHEAD_BYTES } from "@/lib/security/document-validation";
+import {
+  readBoundedMultipartFormData,
+  validateCedulaFileServer,
+} from "@/lib/security/document-validation-server";
+import { classifyEmitirResult, describeScError } from "@/lib/api/emitir-result";
+import { suscribirBody } from "@/lib/api/seguros-caracas.schema";
+import { checkScServiceReady, scSuscribir } from "@/lib/api/sc-upstream";
+import { syncEmittedPolicyToIntake, type IntakeSyncResult } from "@/lib/api/intake-sync";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const MAX_JSON_PAYLOAD_BYTES = 200_000;
+
+function json(
+  body: unknown,
+  status: number,
+  extraHeaders?: Record<string, string>
+): NextResponse {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
+    },
+  });
+}
+
+function fail(
+  status: number,
+  code: string,
+  extraHeaders?: Record<string, string>,
+  message?: string
+): NextResponse {
+  return json(
+    { error: code, ...(message ? { message } : {}) },
+    status,
+    { "X-SC-Error": code, ...extraHeaders }
+  );
+}
+
 export async function POST(req: NextRequest) {
-  const token = process.env.SC_PROXY_TOKEN;
-  if (!token) {
-    return NextResponse.json({ error: "service_disabled" }, { status: 503 });
+  // Check master kill-switch & SC credentials BEFORE consuming daily quota.
+  const ready = checkScServiceReady("/api/emitir/hogar", {
+    productor: true,
+    convenio: true,
+  });
+  if (!ready.ok) {
+    return fail(ready.status, ready.code);
   }
 
   // Browser-only entry point: a real Origin/Referer is required (anti-CSRF).
   if (!isAllowedOrigin(req)) {
-    return NextResponse.json({ error: "forbidden_origin" }, { status: 403 });
+    return fail(403, "forbidden_origin");
   }
 
-  // Rate-limit here, at the real entry point: the downstream fetch to the SC
-  // proxy is server-to-server and carries no client IP, so its limiter would
-  // otherwise bucket every emisión into one global key.
   const ip = clientIp(req);
   const rl = rateLimit(`POST:emitir-hogar:${ip}`, rlConfig.emitMax, rlConfig.windowMs);
   if (!rl.ok) {
-    return NextResponse.json(
-      { error: "rate_limited" },
-      {
-        status: 429,
-        headers: {
-          "Retry-After": String(rl.retryAfterSec),
-          "RateLimit-Limit": String(rl.limit),
-          "RateLimit-Remaining": "0",
-        },
-      }
-    );
+    return fail(429, "rate_limited", {
+      "Retry-After": String(rl.retryAfterSec),
+      "RateLimit-Limit": String(rl.limit),
+      "RateLimit-Remaining": "0",
+    });
   }
 
-  // Anti-bot: a valid Cloudflare Turnstile token is required when configured.
-  if (turnstileConfig.secretKey) {
+  // Anti-bot: fail-closed in production when live SC proxy is enabled.
+  const gate = turnstileGateMode({
+    isProd,
+    scProxyEnabled: segurosCaracas.enabled,
+    secretKey: turnstileConfig.secretKey,
+    scAmbiente: segurosCaracas.ambiente,
+  });
+  if (gate.mode === "misconfigured") {
+    return fail(503, "turnstile_not_configured");
+  }
+  if (gate.mode === "enforce") {
     const check = await verifyTurnstile(
       req.headers.get("x-turnstile-token"),
       ip,
       turnstileConfig.secretKey,
-      turnstileConfig.timeoutMs
+      {
+        timeoutMs: turnstileConfig.timeoutMs,
+        expectedAction: "emitir_hogar",
+        expectedHostnames: isProd
+          ? resolveExpectedHostnames(ALLOWED_ORIGINS, req.headers.get("host"))
+          : undefined,
+      }
     );
     if (!check.ok) {
       return check.reason === "unavailable"
-        ? NextResponse.json({ error: "captcha_unavailable" }, { status: 503 })
-        : NextResponse.json({ error: "captcha_failed" }, { status: 403 });
+        ? fail(503, "captcha_unavailable")
+        : fail(403, "captcha_failed");
     }
+  }
+
+  // Require multipart/form-data (`payload` JSON + mandatory `cedula` File) and
+  // stream through a hard byte-capped reader to prevent chunked OOM DoS.
+  const maxBodyBytes = intakeConfig.cedulaMaxBytes + CEDULA_MULTIPART_OVERHEAD_BYTES;
+  const multipart = await readBoundedMultipartFormData(req, maxBodyBytes);
+  if (!multipart.ok) {
+    return fail(multipart.status, multipart.code);
+  }
+  const { formData } = multipart;
+
+  // Reject missing or duplicate `payload` / `cedula` parts.
+  const payloadParts = formData.getAll("payload");
+  if (payloadParts.length !== 1) {
+    return fail(400, "invalid_payload");
+  }
+  const rawPayload = payloadParts[0];
+  if (typeof rawPayload !== "string" || !rawPayload.trim()) {
+    return fail(400, "invalid_payload");
+  }
+  if (Buffer.byteLength(rawPayload, "utf8") > MAX_JSON_PAYLOAD_BYTES) {
+    return fail(413, "payload_too_large");
   }
 
   let body: unknown;
   try {
-    const text = await req.text();
-    if (text.length > 200_000) return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
-    body = JSON.parse(text);
+    body = JSON.parse(rawPayload);
   } catch {
-    return NextResponse.json({ error: "invalid_json" }, { status: 400 });
+    return fail(400, "invalid_json");
   }
 
-  // Global daily cap: counted only for requests that will really reach SC.
+  // Validate BOTH the Zod payload AND the cédula document BEFORE consuming the
+  // global daily emission cap (preserves H-3 anti-DoS guarantee).
+  const parsed = suscribirBody.safeParse(body);
+  if (!parsed.success) {
+    return fail(400, "invalid_payload");
+  }
+
+  const cedulaParts = formData.getAll("cedula");
+  if (cedulaParts.length === 0) {
+    return fail(400, "missing_cedula");
+  }
+  if (cedulaParts.length !== 1 || !(cedulaParts[0] instanceof File)) {
+    return fail(400, "invalid_cedula");
+  }
+
+  const docCheck = await validateCedulaFileServer(cedulaParts[0], intakeConfig.cedulaMaxBytes);
+  if (!docCheck.ok) {
+    if (docCheck.code === "file_too_large") {
+      return fail(413, "payload_too_large", undefined, docCheck.message);
+    }
+    return fail(400, "invalid_cedula", undefined, docCheck.message);
+  }
+
+  // Global daily cap: counted only for fully validated requests ready to reach SC.
   const cap = consumeDailyEmission(rlConfig.emitDailyMax);
   if (!cap.ok) {
-    return NextResponse.json(
-      { error: "daily_cap_reached" },
-      { status: 429, headers: { "Retry-After": String(cap.retryAfterSec) } }
+    return fail(429, "daily_cap_reached", {
+      "Retry-After": String(cap.retryAfterSec),
+    });
+  }
+
+  const upstream = await scSuscribir(parsed.data.pedido, "/api/emitir/hogar");
+  if (!upstream.ok) {
+    if (upstream.status === 503 || upstream.status === 400) {
+      refundDailyEmission(cap.day);
+    }
+    return json(
+      { error: upstream.code, message: describeScError(upstream.code) },
+      upstream.status,
+      { "X-SC-Error": upstream.code }
     );
   }
 
-  // Forward to our own SC proxy with the Bearer token injected server-side.
-  let res: Response;
-  try {
-    res = await fetch(`${SELF}/api/seguros-caracas/suscribir`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    return NextResponse.json({ error: "upstream_unreachable" }, { status: 502 });
+  if (upstream.status === 400) {
+    refundDailyEmission(cap.day);
   }
 
-  // Never trust the upstream body: parse defensively and classify it.
-  let data: unknown;
-  try {
-    data = JSON.parse(await res.text());
-  } catch {
-    data = undefined;
-  }
-
-  const result = classifyEmitirResult(res.status, data);
+  const result = classifyEmitirResult(upstream.status, upstream.data);
   if (!result.ok) {
-    // SC's own reason (no credentials in it): keys + message, to diagnose rejections.
-    const keys = data && typeof data === "object" ? Object.keys(data as object).join(",") : typeof data;
+    // SC's own reason (no credentials in it): keys + sanitized message, to diagnose rejections.
+    const keys =
+      upstream.data && typeof upstream.data === "object"
+        ? Object.keys(upstream.data as object).join(",")
+        : typeof upstream.data;
+    const cdErr =
+      upstream.data && typeof upstream.data === "object"
+        ? (upstream.data as { cdError?: unknown }).cdError
+        : undefined;
     console.warn(
-      `[emitir] not ok: ${result.code} http=${res.status} cdError=${(data as { cdError?: unknown })?.cdError} keys=[${keys}] msg=${JSON.stringify(result.deError ?? "")}`
+      `[emitir] not ok: ${result.code} http=${upstream.status} cdError=${cdErr} keys=[${keys}] msg=${JSON.stringify(result.deError ?? "")}`
     );
   }
   if (result.ok) {
-    return NextResponse.json(data, { status: res.status });
+    let revision: IntakeSyncResult;
+    try {
+      revision = await syncEmittedPolicyToIntake({
+        poliza: result.poliza,
+        pedido: parsed.data.pedido,
+        documento: docCheck,
+        emitidoEn: new Date().toISOString(),
+      });
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : "unknown_error";
+      console.error(`[intake-sync] status=${errName} poliza=${result.poliza.nuPoliza}`);
+      revision = { estado: "pendiente_reintento" };
+    }
+    const baseData =
+      upstream.data && typeof upstream.data === "object" && !Array.isArray(upstream.data)
+        ? (upstream.data as Record<string, unknown>)
+        : {};
+    return json({ ...baseData, revision }, upstream.status);
   }
-  return NextResponse.json(
+
+  return json(
     {
       error: result.code,
       message: result.message,
       ...(result.code === "sc_rejected"
         ? {
-            cdError: (data as { cdError?: number }).cdError,
+            cdError: (upstream.data as { cdError?: number }).cdError,
             ...(result.deError ? { deError: result.deError } : {}),
           }
         : {}),
     },
-    { status: result.status, headers: { "X-SC-Error": result.code } }
+    result.status,
+    { "X-SC-Error": result.code }
   );
 }
+
+export function GET() {
+  return fail(405, "method_not_allowed", { Allow: "POST" });
+}
+export const PUT = GET;
+export const DELETE = GET;
+export const PATCH = GET;
