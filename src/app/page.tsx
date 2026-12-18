@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
+import { CotizadoresSection } from "@/components/cotizadores-section";
 
 // ─── SVG ICONS ────────────────────────────────────────────────────────────────
 
@@ -395,6 +396,7 @@ export default function LandingPage() {
             { label: "Inicio", href: "#inicio" },
             { label: "Cotizador", href: "#cotizador" },
             { label: "Ramos", href: "#ramos" },
+            { label: "Cotizadores", href: "#cotizadores" },
             { label: "Nosotros", href: "#nosotros" },
             { label: "Contacto", href: "#contacto" },
           ].map(l => (
@@ -455,7 +457,7 @@ export default function LandingPage() {
         position: "fixed", top: "80px", left: 0, right: 0, zIndex: 49,
         backgroundColor: "#3a1335",
         overflow: "hidden", display: "none",
-        maxHeight: menuOpen ? "340px" : "0px",
+        maxHeight: menuOpen ? "400px" : "0px",
         transition: menuOpen
           ? "max-height 300ms cubic-bezier(0.32,0.72,0,1)"
           : "max-height 190ms cubic-bezier(0.23,1,0.32,1)",
@@ -465,6 +467,7 @@ export default function LandingPage() {
             { label: "Inicio", href: "#inicio" },
             { label: "Cotizador", href: "#cotizador" },
             { label: "Ramos", href: "#ramos" },
+            { label: "Cotizadores", href: "#cotizadores" },
             { label: "Nosotros", href: "#nosotros" },
             { label: "Contacto", href: "#contacto" },
           ].map(l => (
@@ -908,6 +911,9 @@ export default function LandingPage() {
           </div>
         </div>
       </section>
+
+      {/* ════ COTIZADORES ═══════════════════════════════════════════════════ */}
+      <CotizadoresSection />
 
       {/* ════ #SIEMPRE PRESENTE ══════════════════════════════════════════════ */}
       <section style={{
