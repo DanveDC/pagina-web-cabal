@@ -12,6 +12,10 @@ export interface TurnstileVerifyOptions {
   expectedHostnames?: string[];
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Safe warning logger for secret/PII-free verification diagnostics. */
+  logWarn?: (msg: string) => void;
+  /** Delay in ms before retrying a transient network/5xx failure (default 200ms). */
+  retryDelayMs?: number;
 }
 
 export type TurnstileGateDecision =
@@ -20,6 +24,42 @@ export type TurnstileGateDecision =
   | { mode: "misconfigured" };
 
 const VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_RETRY_DELAY_MS = 200;
+const MAX_ATTEMPTS = 2;
+
+const SAFE_CODE_RE = /^[a-z0-9_-]{1,48}$/i;
+const SAFE_CAUSE_CODE_RE = /^[a-z0-9_]{1,40}$/i;
+const SAFE_HOSTNAME_RE = /^[a-z0-9.-]{1,120}$/;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractErrorName(err: unknown): string {
+  if (!(err instanceof Error)) return "unknown_error";
+  return SAFE_CODE_RE.test(err.name) ? err.name : "Error";
+}
+
+function extractCauseCode(err: unknown): string {
+  if (!(err instanceof Error)) return "";
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (!cause || typeof cause !== "object") return "";
+  const code = (cause as { code?: unknown }).code;
+  return typeof code === "string" && SAFE_CAUSE_CODE_RE.test(code) ? code : "";
+}
+
+function sanitizeErrorCodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && SAFE_CODE_RE.test(item)) {
+      out.push(item);
+      if (out.length >= 6) break;
+    }
+  }
+  return out;
+}
 
 // Official Cloudflare Turnstile dummy test secrets:
 //   1x... always passes, 2x... always fails, 3x... token already spent.
@@ -105,15 +145,25 @@ export async function verifyTurnstile(
   token: string | null,
   remoteIp: string,
   secret: string,
-  timeoutOrOpts: number | TurnstileVerifyOptions = 5_000,
+  timeoutOrOpts: number | TurnstileVerifyOptions = DEFAULT_TIMEOUT_MS,
   fetchImplArg?: typeof fetch
 ): Promise<TurnstileOutcome> {
   const opts: TurnstileVerifyOptions =
     typeof timeoutOrOpts === "number"
       ? { timeoutMs: timeoutOrOpts, fetchImpl: fetchImplArg }
       : timeoutOrOpts;
-  const timeoutMs = opts.timeoutMs ?? 5_000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchImpl = opts.fetchImpl ?? fetchImplArg ?? fetch;
+  const logWarn = opts.logWarn ?? ((m: string) => console.warn(m));
+  const retryDelayMs = Math.max(0, opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+
+  const warn = (msg: string) => {
+    try {
+      logWarn(msg);
+    } catch {
+      // Never allow diagnostic logging to interrupt verification.
+    }
+  };
 
   const trimmedToken = token?.trim() ?? "";
   if (!trimmedToken || trimmedToken.length > 2048) {
@@ -122,35 +172,85 @@ export async function verifyTurnstile(
   const body = new URLSearchParams({ secret: secret.trim(), response: trimmedToken });
   if (remoteIp && remoteIp !== "no-ip") body.set("remoteip", remoteIp);
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(VERIFY_URL, { method: "POST", body, signal: ctrl.signal });
-    if (!res.ok) return { ok: false, reason: "unavailable" };
-    const data = (await res.json()) as {
-      success?: boolean;
-      action?: string;
-      hostname?: string;
-    };
-    if (data.success !== true) return { ok: false, reason: "invalid_token" };
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let shouldRetry = false;
 
-    if (!isCloudflareDummySecret(secret)) {
-      if (opts.expectedAction !== undefined && data.action !== opts.expectedAction) {
-        return { ok: false, reason: "invalid_token" };
-      }
-      if (opts.expectedHostnames && opts.expectedHostnames.length > 0) {
-        const allowed = opts.expectedHostnames.map((h) => h.toLowerCase());
-        const actual = typeof data.hostname === "string" ? data.hostname.toLowerCase() : "";
-        if (!actual || !allowed.includes(actual)) {
+    try {
+      const res = await fetchImpl(VERIFY_URL, {
+        method: "POST",
+        body,
+        headers: { Accept: "application/json" },
+        redirect: "error",
+        signal: ctrl.signal,
+      });
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        warn(`[turnstile] siteverify http=${res.status} attempt=${attempt}`);
+        if (res.status >= 500 && attempt < MAX_ATTEMPTS) {
+          shouldRetry = true;
+        } else {
+          return { ok: false, reason: "unavailable" };
+        }
+      } else {
+        const data = (await res.json()) as {
+          success?: boolean;
+          action?: unknown;
+          hostname?: unknown;
+          "error-codes"?: unknown;
+        };
+
+        if (data.success !== true) {
+          const codes = sanitizeErrorCodes(data["error-codes"]);
+          warn(`[turnstile] siteverify rejected codes=[${codes.join(",")}]`);
           return { ok: false, reason: "invalid_token" };
         }
+
+        if (!isCloudflareDummySecret(secret)) {
+          if (opts.expectedAction !== undefined && data.action !== opts.expectedAction) {
+            const actualAction =
+              typeof data.action === "string" && SAFE_CODE_RE.test(data.action)
+                ? data.action
+                : "";
+            warn(
+              `[turnstile] siteverify action_mismatch expected=${opts.expectedAction} got=${actualAction || "none"}`
+            );
+            return { ok: false, reason: "invalid_token" };
+          }
+          if (opts.expectedHostnames && opts.expectedHostnames.length > 0) {
+            const allowed = opts.expectedHostnames.map((h) => h.toLowerCase());
+            const rawHost = typeof data.hostname === "string" ? data.hostname.toLowerCase() : "";
+            if (!rawHost || !allowed.includes(rawHost)) {
+              const actualHost = SAFE_HOSTNAME_RE.test(rawHost) ? rawHost : "";
+              warn(`[turnstile] siteverify hostname_mismatch got=${actualHost || "none"}`);
+              return { ok: false, reason: "invalid_token" };
+            }
+          }
+        }
+
+        return { ok: true };
       }
+    } catch (err) {
+      const errName = extractErrorName(err);
+      const causeCode = extractCauseCode(err);
+      warn(
+        `[turnstile] siteverify error=${errName}${causeCode ? ` cause=${causeCode}` : ""} attempt=${attempt}`
+      );
+      if (attempt < MAX_ATTEMPTS) {
+        shouldRetry = true;
+      } else {
+        return { ok: false, reason: "unavailable" };
+      }
+    } finally {
+      clearTimeout(timer);
     }
 
-    return { ok: true };
-  } catch {
-    return { ok: false, reason: "unavailable" };
-  } finally {
-    clearTimeout(timer);
+    if (shouldRetry && retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
   }
+
+  return { ok: false, reason: "unavailable" };
 }

@@ -93,7 +93,7 @@ export const rateLimit = {
 export const turnstile = {
   /** Cloudflare Turnstile secret. Empty = verification disabled. */
   secretKey: (process.env.TURNSTILE_SECRET_KEY ?? "").trim(),
-  timeoutMs: int(process.env.TURNSTILE_TIMEOUT_MS, 5_000),
+  timeoutMs: clampInt(process.env.TURNSTILE_TIMEOUT_MS, 8_000, 1_000, 15_000),
 } as const;
 
 export const intakeSync = {
