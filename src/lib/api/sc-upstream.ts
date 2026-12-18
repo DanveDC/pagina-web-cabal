@@ -5,6 +5,7 @@ import { scAuthHeaders } from "./sc-auth-headers";
 import { logScConfigProblems, scConfigProblems } from "./sc-config-report";
 import {
   SC_ROUTE_MAP,
+  buildScUrlPagoPath,
   executeScUpstream,
   type ScSegment,
   type ScUpstreamCallOptions,
@@ -58,7 +59,7 @@ export function checkScServiceReady(
 
 export async function callScUpstream(
   path: string,
-  opts: ScUpstreamCallOptions & { where: string }
+  opts: ScUpstreamCallOptions & { where: string; timeoutMs?: number }
 ): Promise<ScUpstreamResult> {
   reportConfig(opts.where);
   return executeScUpstream(
@@ -67,7 +68,7 @@ export async function callScUpstream(
       baseUrl: segurosCaracas.baseUrl,
       apiKey: segurosCaracas.apiKey,
       secretId: segurosCaracas.secretId,
-      timeoutMs: segurosCaracas.timeoutMs,
+      timeoutMs: opts.timeoutMs ?? segurosCaracas.timeoutMs,
       maxResponseBytes: segurosCaracas.maxResponseBytes,
     },
     path,
@@ -138,5 +139,36 @@ export async function scSuscribir(
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     rawBody: JSON.stringify(payload),
     where,
+  });
+}
+
+/**
+ * Internal-only helper to request the payment portal URL for an already-emitted
+ * policy (`GET /suscripcionexternaswservicios/suscripcionexternasw/urlInterfacePago`).
+ * Always injects `cdProductor` server-side from environment configuration.
+ */
+export async function scConsultarUrlPago(
+  params: { cdSucursal: number; nuRecibo: number; cdMonedaPago: "01" | "02" },
+  where: string
+): Promise<ScUpstreamResult> {
+  const ready = checkScServiceReady(where, { productor: true });
+  if (!ready.ok) return ready;
+
+  const path = buildScUrlPagoPath({
+    cdProductor: segurosCaracas.productor,
+    cdSucursal: params.cdSucursal,
+    nuRecibo: params.nuRecibo,
+    cdMonedaPago: params.cdMonedaPago,
+  });
+  if (!path) {
+    return { ok: false, status: 400, code: "invalid_parameters" };
+  }
+
+  return callScUpstream(path, {
+    method: "GET",
+    where,
+    // Keep post-emission payment link lookup bounded so a stalled SC call
+    // cannot push the overall POST /api/emitir/hogar response into a proxy 504.
+    timeoutMs: Math.min(segurosCaracas.timeoutMs, 8_000),
   });
 }

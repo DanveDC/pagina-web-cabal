@@ -175,6 +175,18 @@ export interface ClienteOk {
   };
 }
 
+// 7. Consulta de URL de pago (GET /urlInterfacePago)
+export type CdMonedaPago = "01" | "02";
+
+export interface UrlPagoOk {
+  cdError: 0;
+  url: string;
+}
+
+export type EmitirPagoResult =
+  | { ok: true; url: string; cdMonedaPago: CdMonedaPago }
+  | { ok: false; cdMonedaPago: CdMonedaPago };
+
 // ─── FORM STATE (UI layer) ───────────────────────────────────────────────────
 // Every field is a string while the user types. Numeric/typed coercion happens
 // once, at submit time, via `toSuscribirPersona`.

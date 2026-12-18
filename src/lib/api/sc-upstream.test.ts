@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { executeScUpstream, type ScUpstreamConfig } from "./sc-upstream-core";
+import {
+  SC_ROUTE_MAP,
+  SC_URL_PAGO_PATH,
+  buildScUrlPagoPath,
+  executeScUpstream,
+  type ScUpstreamConfig,
+} from "./sc-upstream-core";
 
 const BASE_CFG: ScUpstreamConfig = {
   enabled: true,
@@ -209,4 +215,80 @@ test("sc-upstream: streams chunks and cancels immediately on Content-Length or s
   assert.deepEqual(streamRes, { ok: false, status: 502, code: "upstream_response_too_large" });
   assert.equal(cancelled, true);
   assert.ok(chunksPulled <= 3, `expected early abort, pulled ${chunksPulled} chunks`);
+});
+
+test("sc-upstream: urlInterfacePago is internal-only (excluded from SC_ROUTE_MAP) and validates query params", async () => {
+  // Never exposed via /api/seguros-caracas/[...path]
+  assert.equal("urlInterfacePago" in SC_ROUTE_MAP, false);
+  assert.equal("pago" in SC_ROUTE_MAP, false);
+  assert.equal(Object.values(SC_ROUTE_MAP).includes(SC_URL_PAGO_PATH as never), false);
+
+  const path = buildScUrlPagoPath({
+    cdProductor: "12345",
+    cdSucursal: 1,
+    nuRecibo: 987654,
+    cdMonedaPago: "02",
+  });
+  assert.equal(
+    path,
+    `${SC_URL_PAGO_PATH}?cdProductor=12345&cdSucursal=1&nuRecibo=987654&cdMonedaPago=02`
+  );
+
+  // cdSucursal = 0 and cdMonedaPago = "01" are valid
+  assert.equal(
+    buildScUrlPagoPath({
+      cdProductor: "99",
+      cdSucursal: 0,
+      nuRecibo: 1,
+      cdMonedaPago: "01",
+    }),
+    `${SC_URL_PAGO_PATH}?cdProductor=99&cdSucursal=0&nuRecibo=1&cdMonedaPago=01`
+  );
+
+  // Rejects invalid parameters
+  assert.equal(
+    buildScUrlPagoPath({ cdProductor: "", cdSucursal: 1, nuRecibo: 10, cdMonedaPago: "02" }),
+    null
+  );
+  assert.equal(
+    buildScUrlPagoPath({ cdProductor: "1", cdSucursal: -1, nuRecibo: 10, cdMonedaPago: "02" }),
+    null
+  );
+  assert.equal(
+    buildScUrlPagoPath({ cdProductor: "1", cdSucursal: 1.5, nuRecibo: 10, cdMonedaPago: "02" }),
+    null
+  );
+  assert.equal(
+    buildScUrlPagoPath({ cdProductor: "1", cdSucursal: 1, nuRecibo: 0, cdMonedaPago: "02" }),
+    null
+  );
+  assert.equal(
+    buildScUrlPagoPath({ cdProductor: "1", cdSucursal: 1, nuRecibo: -5, cdMonedaPago: "02" }),
+    null
+  );
+  assert.equal(
+    buildScUrlPagoPath({
+      cdProductor: "1",
+      cdSucursal: 1,
+      nuRecibo: 10,
+      cdMonedaPago: "03" as "01",
+    }),
+    null
+  );
+
+  // Upstream failure on urlInterfacePago never leaks cdProductor or nuRecibo in logs
+  const logs: string[] = [];
+  const failRes = await executeScUpstream(BASE_CFG, path!, {
+    method: "GET",
+    fetchImpl: (async () => {
+      throw new TypeError(`fetch failed ${path}`);
+    }) as unknown as typeof fetch,
+    logError: (m) => logs.push(m),
+  });
+  assert.deepEqual(failRes, { ok: false, status: 502, code: "upstream_unreachable" });
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0]!.includes(SC_URL_PAGO_PATH));
+  assert.ok(!logs[0]!.includes("12345"));
+  assert.ok(!logs[0]!.includes("987654"));
+  assert.ok(!logs[0]!.includes("?"));
 });

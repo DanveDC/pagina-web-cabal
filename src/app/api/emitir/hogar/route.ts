@@ -31,7 +31,8 @@ import {
 } from "@/lib/security/document-validation-server";
 import { classifyEmitirResult, describeScError } from "@/lib/api/emitir-result";
 import { suscribirBody } from "@/lib/api/seguros-caracas.schema";
-import { checkScServiceReady, scSuscribir } from "@/lib/api/sc-upstream";
+import { checkScServiceReady, scConsultarUrlPago, scSuscribir } from "@/lib/api/sc-upstream";
+import { resolveScPaymentLink, type CdMonedaPago } from "@/lib/api/sc-pago";
 import { syncEmittedPolicyToIntake, type IntakeSyncResult } from "@/lib/api/intake-sync";
 
 export const runtime = "nodejs";
@@ -214,24 +215,42 @@ export async function POST(req: NextRequest) {
     );
   }
   if (result.ok) {
-    let revision: IntakeSyncResult;
-    try {
-      revision = await syncEmittedPolicyToIntake({
-        poliza: result.poliza,
-        pedido: parsed.data.pedido,
-        documento: docCheck,
-        emitidoEn: new Date().toISOString(),
-      });
-    } catch (err) {
+    const cdMonedaPago: CdMonedaPago =
+      parsed.data.pedido.cdMonedaPago ?? parsed.data.pedido.cdMoneda;
+
+    const revisionPromise: Promise<IntakeSyncResult> = syncEmittedPolicyToIntake({
+      poliza: result.poliza,
+      pedido: parsed.data.pedido,
+      documento: docCheck,
+      emitidoEn: new Date().toISOString(),
+    }).catch((err: unknown) => {
       const errName = err instanceof Error ? err.name : "unknown_error";
       console.error(`[intake-sync] status=${errName} poliza=${result.poliza.nuPoliza}`);
-      revision = { estado: "pendiente_reintento" };
-    }
+      return { estado: "pendiente_reintento" as const };
+    });
+
+    const pagoPromise = resolveScPaymentLink(
+      () =>
+        scConsultarUrlPago(
+          {
+            cdSucursal: result.poliza.cdSucursal,
+            nuRecibo: result.poliza.nuRecibo,
+            cdMonedaPago,
+          },
+          "/api/emitir/hogar"
+        ),
+      {
+        cdMonedaPago,
+        nuPoliza: result.poliza.nuPoliza,
+      }
+    );
+
+    const [revision, pago] = await Promise.all([revisionPromise, pagoPromise]);
     const baseData =
       upstream.data && typeof upstream.data === "object" && !Array.isArray(upstream.data)
         ? (upstream.data as Record<string, unknown>)
         : {};
-    return json({ ...baseData, revision }, upstream.status);
+    return json({ ...baseData, revision, pago }, upstream.status);
   }
 
   return json(

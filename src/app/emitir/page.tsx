@@ -32,6 +32,11 @@ import {
   type Poliza,
 } from "@/lib/api/emitir-result";
 import {
+  isSafeScPaymentUrl,
+  parseEmitirPagoResult,
+  type EmitirPagoResult,
+} from "@/lib/api/sc-pago";
+import {
   composeDireccion,
   buildSuscribirPayload,
   validatePersona,
@@ -108,6 +113,13 @@ const UploadIcon = () => (
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
     <polyline points="17 8 12 3 7 8" />
     <line x1="12" y1="3" x2="12" y2="15" />
+  </svg>
+);
+const ExternalLinkIcon = () => (
+  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    <polyline points="15 3 21 3 21 9" />
+    <line x1="10" y1="14" x2="21" y2="3" />
   </svg>
 );
 
@@ -1108,6 +1120,7 @@ function StepConfirmar({
   const [error, setError] = useState("");
   const [poliza, setPoliza] = useState<Poliza | null>(null);
   const [revision, setRevision] = useState<IntakeSyncResult | null>(null);
+  const [pago, setPago] = useState<EmitirPagoResult | null>(null);
   const [emittedAt, setEmittedAt] = useState<Date | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [manualCopyText, setManualCopyText] = useState("");
@@ -1118,6 +1131,8 @@ function StepConfirmar({
 
   const emitir = async () => {
     setError("");
+    setPago(null);
+    setRevision(null);
     if (!cedulaFile || !cedulaMeta) {
       setError("Debe adjuntar una imagen o PDF válido de la cédula antes de emitir.");
       return;
@@ -1190,6 +1205,7 @@ function StepConfirmar({
         setEmittedAt(new Date());
         setPoliza(outcome.poliza);
         setRevision(parseRevisionStatus(data));
+        setPago(parseEmitirPagoResult(data));
       } else if (!outcome.ok) {
         // A 5xx body may be replaced by DigitalOcean: the code also travels in X-SC-Error.
         const hdr = data === undefined ? res.headers.get("x-sc-error") : null;
@@ -1344,11 +1360,78 @@ function StepConfirmar({
       {emittedAt && (() => {
         const { date, time } = formatCaracasDateTime(emittedAt);
         return (
-          <p style={{ fontSize: "13px", color: "#7a6d74", marginBottom: "20px" }}>
+          <p style={{ fontSize: "13px", color: "#7a6d74", marginBottom: "24px" }}>
             Fecha y hora de registro: {date} {time} (hora de Caracas)
           </p>
         );
       })()}
+
+      {pago?.ok && isSafeScPaymentUrl(pago.url) && (
+        <div
+          style={{
+            maxWidth: "460px",
+            margin: "0 auto 28px",
+            padding: "20px 24px",
+            borderRadius: "8px",
+            backgroundColor: "#fff7f9",
+            border: "1.5px solid #d2c2cb",
+          }}
+        >
+          <a
+            href={pago.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              padding: "12px 24px",
+              borderRadius: "4px",
+              fontSize: "14px",
+              fontWeight: 700,
+              backgroundColor: "#3A1335",
+              color: "#fff",
+              textDecoration: "none",
+            }}
+          >
+            Ir a pagar en Seguros Caracas <ExternalLinkIcon />
+          </a>
+          <p style={{ fontSize: "12.5px", color: "#4e444b", lineHeight: 1.55, marginTop: "12px", marginBottom: 0 }}>
+            Moneda de pago:{" "}
+            <strong>{pago.cdMonedaPago === "01" ? "Bolívares (Bs.)" : "USD"}</strong>. El pago se
+            completa de forma segura en el portal oficial de Seguros Caracas.
+          </p>
+        </div>
+      )}
+
+      {pago && !pago.ok && (
+        <div
+          role="status"
+          style={{
+            maxWidth: "460px",
+            margin: "0 auto 28px",
+            padding: "16px 20px",
+            borderRadius: "8px",
+            backgroundColor: "#f5ebef",
+            border: "1px solid #d2c2cb",
+            color: "#4e444b",
+            fontSize: "13px",
+            lineHeight: 1.55,
+            textAlign: "left",
+          }}
+        >
+          <div style={{ fontWeight: 700, color: "#3A1335", marginBottom: "4px" }}>
+            Enlace de pago no disponible en este momento
+          </div>
+          <div>
+            Su póliza ya fue emitida correctamente, pero el portal de Seguros Caracas no pudo
+            generar el enlace de pago en línea en este instante (por ejemplo, fuera de su horario de
+            atención). Un asesor de Cabal podrá facilitarle el enlace con su número de póliza y
+            recibo.
+          </div>
+        </div>
+      )}
 
       <div style={{ marginBottom: "24px" }}>
         <button onClick={copiar} style={{ display: "inline-flex", alignItems: "center", gap: "8px", padding: "10px 20px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, backgroundColor: "transparent", color: "#3A1335", border: "1.5px solid #3A1335", cursor: "pointer" }}>
@@ -1369,7 +1452,22 @@ function StepConfirmar({
         )}
       </div>
 
-      <button onClick={() => window.location.reload()} style={{ display: "inline-flex", alignItems: "center", gap: "8px", padding: "11px 24px", borderRadius: "4px", fontSize: "14px", fontWeight: 600, backgroundColor: "#3A1335", color: "#fff", border: "none", cursor: "pointer" }}>
+      <button
+        onClick={() => window.location.reload()}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "8px",
+          padding: "11px 24px",
+          borderRadius: "4px",
+          fontSize: "14px",
+          fontWeight: 600,
+          backgroundColor: pago?.ok ? "transparent" : "#3A1335",
+          color: pago?.ok ? "#3A1335" : "#fff",
+          border: pago?.ok ? "1.5px solid #d2c2cb" : "none",
+          cursor: "pointer",
+        }}
+      >
         Emitir otra póliza
       </button>
     </div>

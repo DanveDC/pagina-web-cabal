@@ -14,9 +14,36 @@ export const SC_ROUTE_MAP = {
 
 export type ScSegment = keyof typeof SC_ROUTE_MAP;
 
+// Internal-only endpoint (intentionally excluded from SC_ROUTE_MAP so the
+// generic /api/seguros-caracas/[...path] proxy never exposes it).
+export const SC_URL_PAGO_PATH =
+  "/suscripcionexternaswservicios/suscripcionexternasw/urlInterfacePago";
+
+export function buildScUrlPagoPath(params: {
+  cdProductor: string;
+  cdSucursal: number;
+  nuRecibo: number;
+  cdMonedaPago: "01" | "02";
+}): string | null {
+  const productor = typeof params.cdProductor === "string" ? params.cdProductor.trim() : "";
+  if (!productor) return null;
+  if (!Number.isSafeInteger(params.cdSucursal) || params.cdSucursal < 0) return null;
+  if (!Number.isSafeInteger(params.nuRecibo) || params.nuRecibo <= 0) return null;
+  if (params.cdMonedaPago !== "01" && params.cdMonedaPago !== "02") return null;
+
+  const sp = new URLSearchParams({
+    cdProductor: productor,
+    cdSucursal: String(params.cdSucursal),
+    nuRecibo: String(params.nuRecibo),
+    cdMonedaPago: params.cdMonedaPago,
+  });
+  return `${SC_URL_PAGO_PATH}?${sp.toString()}`;
+}
+
 export type ScUpstreamErrorCode =
   | "service_disabled"
   | "credentials_not_configured"
+  | "invalid_parameters"
   | "upstream_unauthorized"
   | "upstream_bad_response"
   | "upstream_response_too_large"
