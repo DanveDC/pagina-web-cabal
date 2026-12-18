@@ -37,6 +37,18 @@ import {
   type EmitirPagoResult,
 } from "@/lib/api/sc-pago";
 import {
+  TEST_ASEGURADO_PRESET,
+  TEST_INMUEBLE_BASE,
+  PREFERRED_ESTADO_PATTERNS,
+  PREFERRED_INDOLE_PATTERNS,
+  PREFERRED_CIUDAD_PATTERNS,
+  createTestCedulaFile,
+  defaultMonedaPagoForPlan,
+  isTestAutofillAllowed,
+  pickBestCatalogItem,
+  pickPreferredFrecuencia,
+} from "@/lib/api/emitir-test-preset";
+import {
   composeDireccion,
   buildSuscribirPayload,
   validatePersona,
@@ -52,6 +64,8 @@ import {
   type HogarFormState,
 } from "@/types/seguros-caracas";
 import type {
+  CdMonedaPago,
+  Ciudad,
   ListasInicialesOk,
   CiudadesOk,
   SectoresOk,
@@ -216,15 +230,39 @@ function SelectInput({ value, onChange, options, placeholder, disabled }: {
 
 // ─── Stepper ─────────────────────────────────────────────────────────────────
 
-function Stepper({ current }: { current: number }) {
+function Stepper({
+  current,
+  canNavigateTo,
+  onSelectStep,
+}: {
+  current: number;
+  canNavigateTo: (stepId: number) => boolean;
+  onSelectStep: (stepId: number) => void;
+}) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: "0", marginBottom: "40px" }}>
       {STEPS.map((s, i) => {
         const done = s.id < current;
         const active = s.id === current;
+        const clickable = !active && canNavigateTo(s.id);
         return (
           <div key={s.id} style={{ display: "flex", alignItems: "center", flex: i < STEPS.length - 1 ? 1 : "none" }}>
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "4px" }}>
+            <button
+              type="button"
+              disabled={!clickable}
+              aria-current={active ? "step" : undefined}
+              onClick={() => { if (clickable) onSelectStep(s.id); }}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: "4px",
+                background: "transparent",
+                border: "none",
+                padding: 0,
+                cursor: clickable ? "pointer" : "default",
+              }}
+            >
               <div style={{
                 width: "32px", height: "32px", borderRadius: "50%",
                 backgroundColor: done || active ? "#3A1335" : "#f5ebef",
@@ -237,7 +275,7 @@ function Stepper({ current }: { current: number }) {
                 {done ? <CheckCircleIcon /> : s.id}
               </div>
               <span style={{ fontSize: "10px", fontWeight: active ? 700 : 500, color: active ? "#3A1335" : "#7a6d74", whiteSpace: "nowrap" }}>{s.label}</span>
-            </div>
+            </button>
             {i < STEPS.length - 1 && (
               <div style={{ flex: 1, height: "2px", backgroundColor: done ? "#3A1335" : "#d2c2cb", margin: "0 4px", marginBottom: "16px", transition: "background-color 200ms ease" }} />
             )}
@@ -251,25 +289,25 @@ function Stepper({ current }: { current: number }) {
 // ─── Step 1: Selección de Plan ───────────────────────────────────────────────
 
 function StepPlan({
+  propuestas,
+  loading,
+  error,
+  onRetry,
+  initialPlan,
+  initialFreq,
   onNext,
 }: {
+  propuestas: Propuesta[];
+  loading: boolean;
+  error: string;
+  onRetry: () => void;
+  initialPlan: Propuesta | null;
+  initialFreq: FrecuenciaPago | null;
   onNext: (plan: Propuesta, freq: FrecuenciaPago) => void;
 }) {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [propuestas, setPropuestas] = useState<Propuesta[]>([]);
-  const [selected, setSelected] = useState<{ plan: Propuesta; freq: FrecuenciaPago } | null>(null);
-
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    scClient.getPropuestas()
-      .then((r) => {
-        if (r.ok && "propuestas" in r.data) setPropuestas((r.data as PropuestasOk).propuestas);
-        else setError("No se pudieron cargar los planes. " + scResultMessage(r));
-      })
-      .catch(() => setError("Error al conectar con Seguros Caracas."))
-      .finally(() => setLoading(false));
-  }, [attempt]);
+  const [selected, setSelected] = useState<{ plan: Propuesta; freq: FrecuenciaPago } | null>(
+    initialPlan && initialFreq ? { plan: initialPlan, freq: initialFreq } : null
+  );
 
   if (loading) return (
     <div style={{ textAlign: "center", padding: "60px 0", color: "#7a6d74" }}>
@@ -281,7 +319,7 @@ function StepPlan({
     <div style={{ padding: "24px", backgroundColor: "#fef2f2", border: "1px solid #fecaca", borderRadius: "8px", color: "#DC2626", fontSize: "14px" }}>
       <div>{error}</div>
       <button
-        onClick={() => { setError(""); setLoading(true); setAttempt((n) => n + 1); }}
+        onClick={onRetry}
         style={{ marginTop: "14px", padding: "8px 18px", borderRadius: "4px", fontSize: "13px", fontWeight: 600, backgroundColor: "#3A1335", color: "#fff", border: "none", cursor: "pointer" }}
       >
         Reintentar
@@ -383,42 +421,41 @@ function StepPlan({
 // ─── Step 2: Datos del Inmueble ──────────────────────────────────────────────
 
 function StepInmueble({
-  onNext, onBack,
+  listas,
+  loadingListas,
+  listasError,
+  onRetryListas,
+  initialInmueble,
+  initialCiudades,
+  initialSectores,
+  onNext,
+  onBack,
 }: {
-  onNext: (inmueble: HogarFormState["inmueble"]) => void;
+  listas: ListasInicialesOk | null;
+  loadingListas: boolean;
+  listasError: string;
+  onRetryListas: () => void;
+  initialInmueble: HogarFormState["inmueble"] | null;
+  initialCiudades: CiudadesOk["ciudades"];
+  initialSectores: SectoresOk["sectores"];
+  onNext: (
+    inmueble: HogarFormState["inmueble"],
+    ciudades: CiudadesOk["ciudades"],
+    sectores: SectoresOk["sectores"]
+  ) => void;
   onBack: () => void;
 }) {
-  const [listas, setListas] = useState<ListasInicialesOk | null>(null);
-  const [ciudades, setCiudades] = useState<CiudadesOk["ciudades"]>([]);
-  const [sectores, setSectores] = useState<SectoresOk["sectores"]>([]);
+  const [ciudades, setCiudades] = useState<CiudadesOk["ciudades"]>(initialCiudades);
+  const [sectores, setSectores] = useState<SectoresOk["sectores"]>(initialSectores);
   const [loadingCiudades, setLoadingCiudades] = useState(false);
   const [loadingSectores, setLoadingSectores] = useState(false);
-  const [form, setForm] = useState<HogarFormState["inmueble"]>(INMUEBLE_EMPTY);
+  const [form, setForm] = useState<HogarFormState["inmueble"]>(
+    initialInmueble ? { ...initialInmueble } : INMUEBLE_EMPTY
+  );
   const [errors, setErrors] = useState<Partial<Record<string, string>>>({});
   const [submitted, setSubmitted] = useState(false);
-  const [loadingListas, setLoadingListas] = useState(true);
   const [catalogError, setCatalogError] = useState("");
   const [retry, setRetry] = useState<null | (() => void)>(null);
-  const [listasAttempt, setListasAttempt] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    scClient.getListasIniciales().then((r) => {
-      if (cancelled) return;
-      if (r.ok && "estados" in r.data) {
-        setListas(r.data as ListasInicialesOk);
-      } else {
-        setCatalogError("No se pudieron cargar los catálogos. " + scResultMessage(r));
-        setRetry(() => () => {
-          setLoadingListas(true);
-          setCatalogError("");
-          setListasAttempt((n) => n + 1);
-        });
-      }
-      setLoadingListas(false);
-    });
-    return () => { cancelled = true; };
-  }, [listasAttempt]);
 
   const handleEstado = useCallback(async (cdEstado: string) => {
     const found = listas?.estados.find((e) => e.codigo === cdEstado);
@@ -429,7 +466,12 @@ function StepInmueble({
     setCatalogError("");
     const r = await scClient.getCiudades(cdEstado);
     if (r.ok && "ciudades" in r.data) {
-      setCiudades((r.data as CiudadesOk).ciudades);
+      const list = (r.data as CiudadesOk).ciudades;
+      setCiudades(
+        list.length > 0
+          ? list
+          : [{ codigo: "-1", descripcion: "SIN CIUDAD", x: "0", y: "0" }]
+      );
     } else {
       setCatalogError("No se pudieron cargar las ciudades. " + scResultMessage(r));
       setRetry(() => () => { void handleEstado(cdEstado); });
@@ -469,13 +511,15 @@ function StepInmueble({
     setSubmitted(true);
     const errs = validateInmueble(form);
     if (hasErrors(errs)) { setErrors(errs); return; }
-    onNext(form);
+    onNext(form, ciudades, sectores);
   };
 
   const estadoOpts = (listas?.estados ?? []).map((e) => ({ value: e.codigo, label: e.descripcion }));
   const indoleOpts = (listas?.indoles ?? []).map((e) => ({ value: e.codigo, label: e.descripcion }));
   const ciudadOpts = ciudades.map((c) => ({ value: c.codigo, label: c.descripcion }));
   const sectorOpts = sectores.map((s) => ({ value: s.codigo, label: s.descripcion }));
+  const activeCatalogError = catalogError || listasError;
+  const activeRetry = catalogError ? retry : listasError ? onRetryListas : null;
 
   return (
     <div>
@@ -488,11 +532,11 @@ function StepInmueble({
       {loadingListas && (
         <p style={{ fontSize: "13px", color: "#7a6d74", marginBottom: "16px" }}>Cargando listados de Seguros Caracas…</p>
       )}
-      {catalogError && (
+      {activeCatalogError && (
         <div role="alert" style={{ padding: "14px 18px", backgroundColor: "#fef2f2", border: "1px solid #fecaca", borderRadius: "6px", color: "#DC2626", fontSize: "14px", marginBottom: "20px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
-          <span>{catalogError.startsWith("No se pudieron") ? catalogError : "No se pudieron cargar los listados. " + catalogError}</span>
-          {retry && (
-            <button onClick={() => retry()} style={{ padding: "6px 14px", borderRadius: "4px", fontSize: "13px", fontWeight: 600, backgroundColor: "transparent", color: "#DC2626", border: "1.5px solid #DC2626", cursor: "pointer" }}>
+          <span>{activeCatalogError.startsWith("No se pudieron") ? activeCatalogError : "No se pudieron cargar los listados. " + activeCatalogError}</span>
+          {activeRetry && (
+            <button onClick={() => activeRetry()} style={{ padding: "6px 14px", borderRadius: "4px", fontSize: "13px", fontWeight: 600, backgroundColor: "transparent", color: "#DC2626", border: "1.5px solid #DC2626", cursor: "pointer" }}>
               Reintentar
             </button>
           )}
@@ -720,8 +764,18 @@ function PersonaForm({
 
 // ─── Step 3: Asegurado ───────────────────────────────────────────────────────
 
-function StepAsegurado({ onNext, onBack }: { onNext: (a: PersonaFormState) => void; onBack: () => void }) {
-  const [form, setForm] = useState<PersonaFormState>({ ...PERSONA_EMPTY });
+function StepAsegurado({
+  initialAsegurado,
+  onNext,
+  onBack,
+}: {
+  initialAsegurado: PersonaFormState | null;
+  onNext: (a: PersonaFormState) => void;
+  onBack: () => void;
+}) {
+  const [form, setForm] = useState<PersonaFormState>(
+    initialAsegurado ? { ...initialAsegurado } : { ...PERSONA_EMPTY }
+  );
   const [errors, setErrors] = useState<Partial<Record<keyof PersonaFormState, string>>>({});
 
   const handleNext = () => {
@@ -752,9 +806,23 @@ function StepAsegurado({ onNext, onBack }: { onNext: (a: PersonaFormState) => vo
 
 // ─── Step 4: Tomador ─────────────────────────────────────────────────────────
 
-function StepTomador({ asegurado, onNext, onBack }: { asegurado: PersonaFormState; onNext: (t: PersonaFormState, igual: boolean) => void; onBack: () => void }) {
-  const [igual, setIgual] = useState(true);
-  const [form, setForm] = useState<PersonaFormState>({ ...PERSONA_EMPTY });
+function StepTomador({
+  asegurado,
+  initialTomador,
+  initialIgual,
+  onNext,
+  onBack,
+}: {
+  asegurado: PersonaFormState;
+  initialTomador: PersonaFormState | null;
+  initialIgual: boolean;
+  onNext: (t: PersonaFormState, igual: boolean) => void;
+  onBack: () => void;
+}) {
+  const [igual, setIgual] = useState(initialIgual);
+  const [form, setForm] = useState<PersonaFormState>(
+    !initialIgual && initialTomador ? { ...initialTomador } : { ...PERSONA_EMPTY }
+  );
   const [errors, setErrors] = useState<Partial<Record<keyof PersonaFormState, string>>>({});
 
   const handleNext = () => {
@@ -1103,18 +1171,37 @@ type DemoPreviewBundle = {
 };
 
 function StepConfirmar({
-  plan, freq, inmueble, asegurado, tomador, tomadorIgual, cedulaFile, cedulaMeta, onEditCedula, onBack,
+  plan,
+  freq,
+  cdMonedaPago,
+  onChangeMonedaPago,
+  inmueble,
+  asegurado,
+  tomador,
+  tomadorIgual,
+  cedulaFile,
+  cedulaMeta,
+  polizaEmitted,
+  onEditCedula,
+  onBack,
+  onPolizaEmitted,
+  onSubmittingChange,
 }: {
   plan: Propuesta;
   freq: FrecuenciaPago;
+  cdMonedaPago: CdMonedaPago;
+  onChangeMonedaPago: (moneda: CdMonedaPago) => void;
   inmueble: HogarFormState["inmueble"];
   asegurado: PersonaFormState;
   tomador: PersonaFormState;
   tomadorIgual: boolean;
   cedulaFile: File | null;
   cedulaMeta: CedulaValidationOk | null;
+  polizaEmitted: boolean;
   onEditCedula: () => void;
   onBack: () => void;
+  onPolizaEmitted: () => void;
+  onSubmittingChange: (submitting: boolean) => void;
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -1129,7 +1216,14 @@ function StepConfirmar({
   const [preview, setPreview] = useState<DemoPreviewBundle | null>(null);
   const captchaRequired = Boolean(TURNSTILE_SITE_KEY) && SC_ENABLED && !SC_DEMO;
 
+  useEffect(() => {
+    return () => {
+      onSubmittingChange(false);
+    };
+  }, [onSubmittingChange]);
+
   const emitir = async () => {
+    if (submitting || poliza || polizaEmitted) return;
     setError("");
     setPago(null);
     setRevision(null);
@@ -1139,7 +1233,7 @@ function StepConfirmar({
     }
     const result = buildSuscribirPayload(
       { inmueble, asegurado, tomadorIgualAsegurado: tomadorIgual, tomador },
-      { cdOpcion: plan.cdOpcion, cdMoneda: plan.cdMoneda, frPago: freq.cdFrPago }
+      { cdOpcion: plan.cdOpcion, cdMoneda: plan.cdMoneda, frPago: freq.cdFrPago, cdMonedaPago }
     );
     if (!result.ok) {
       setError("Hay errores de validación. Por favor regrese y corrija los datos.");
@@ -1183,6 +1277,7 @@ function StepConfirmar({
     const tokenToSend = captchaToken;
     if (captchaRequired) setCaptchaToken("");
     setSubmitting(true);
+    onSubmittingChange(true);
     try {
       const formData = new FormData();
       formData.append("payload", JSON.stringify(result.payload));
@@ -1206,6 +1301,7 @@ function StepConfirmar({
         setPoliza(outcome.poliza);
         setRevision(parseRevisionStatus(data));
         setPago(parseEmitirPagoResult(data));
+        onPolizaEmitted();
       } else if (!outcome.ok) {
         // A 5xx body may be replaced by DigitalOcean: the code also travels in X-SC-Error.
         const hdr = data === undefined ? res.headers.get("x-sc-error") : null;
@@ -1219,10 +1315,12 @@ function StepConfirmar({
       }
     } catch {
       setError("Error de conexión al emitir la póliza.");
+    } finally {
+      // Turnstile tokens are single-use: always ask for a fresh one.
+      setCaptchaReset((n) => n + 1);
+      setSubmitting(false);
+      onSubmittingChange(false);
     }
-    // Turnstile tokens are single-use: always ask for a fresh one.
-    setCaptchaReset((n) => n + 1);
-    setSubmitting(false);
   };
 
   const copiar = async () => {
@@ -1473,7 +1571,8 @@ function StepConfirmar({
     </div>
   );
 
-  const submitDisabled = submitting || !cedulaFile || !cedulaMeta || (captchaRequired && !captchaToken);
+  const submitDisabled =
+    submitting || polizaEmitted || !cedulaFile || !cedulaMeta || (captchaRequired && !captchaToken);
 
   return (
     <div>
@@ -1496,6 +1595,7 @@ function StepConfirmar({
           <SummaryRow label="Plan" value={plan.nmPropuesta} />
           <SummaryRow label="Frecuencia" value={frecuenciaLabel(freq.cdFrPago, freq.deFrPago)} />
           <SummaryRow label="Prima" value={formatPrima(plan.cdMoneda, primaFrecuencia(freq, plan.cdMoneda))} />
+          <SummaryRow label="Moneda de pago" value={cdMonedaPago === "01" ? "Bolívares (Bs.)" : "Dólares (USD)"} />
         </div>
 
         {/* Inmueble */}
@@ -1578,6 +1678,93 @@ function StepConfirmar({
         </div>
       </div>
 
+      {/* Moneda de pago (pasarela Seguros Caracas) */}
+      <div style={{ marginBottom: "28px" }}>
+        <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#3A1335", marginBottom: "6px" }}>
+          Moneda de pago (pasarela Seguros Caracas)
+        </div>
+        <p style={{ fontSize: "13px", color: "#7a6d74", marginTop: 0, marginBottom: "12px" }}>
+          Elija la moneda en la que desea realizar el pago al ingresar a la pasarela de Seguros Caracas.
+        </p>
+        <div
+          role="radiogroup"
+          aria-label="Moneda de pago (pasarela Seguros Caracas)"
+          style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}
+        >
+          {(
+            [
+              {
+                code: "01" as const,
+                title: "Bolívares (Bs.)",
+                subtitle: "Pago en moneda nacional",
+                amount:
+                  typeof freq.mtPrimaBs === "number" && Number.isFinite(freq.mtPrimaBs)
+                    ? formatPrima("01", freq.mtPrimaBs)
+                    : null,
+              },
+              {
+                code: "02" as const,
+                title: "Dólares (USD)",
+                subtitle: "Pago en divisas",
+                amount:
+                  typeof freq.mtPrimaUsd === "number" && Number.isFinite(freq.mtPrimaUsd)
+                    ? formatPrima("02", freq.mtPrimaUsd)
+                    : null,
+              },
+            ] as const
+          ).map((opt) => {
+            const active = cdMonedaPago === opt.code;
+            return (
+              <button
+                key={opt.code}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={submitting}
+                onClick={() => onChangeMonedaPago(opt.code)}
+                style={{
+                  textAlign: "left",
+                  padding: "16px 18px",
+                  borderRadius: "8px",
+                  border: `2px solid ${active ? "#3A1335" : "#d2c2cb"}`,
+                  backgroundColor: active ? "#f5ebef" : "#fff",
+                  cursor: submitting ? "not-allowed" : "pointer",
+                  opacity: submitting ? 0.65 : 1,
+                  transition: "all 140ms ease",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                  <span style={{ fontSize: "15px", fontWeight: 700, color: active ? "#3A1335" : "#1f1a1d" }}>
+                    {opt.title}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      width: "18px",
+                      height: "18px",
+                      borderRadius: "50%",
+                      border: `2px solid ${active ? "#3A1335" : "#d2c2cb"}`,
+                      backgroundColor: active ? "#3A1335" : "transparent",
+                      boxShadow: active ? "inset 0 0 0 3px #f5ebef" : "none",
+                      flexShrink: 0,
+                    }}
+                  />
+                </div>
+                <span style={{ fontSize: "12px", color: "#7a6d74" }}>{opt.subtitle}</span>
+                {opt.amount && (
+                  <span style={{ fontSize: "16px", fontWeight: 700, color: "#3A1335", marginTop: "6px" }}>
+                    {opt.amount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {error && (
         <div style={{ padding: "14px 18px", backgroundColor: "#fef2f2", border: "1px solid #fecaca", borderRadius: "6px", color: "#DC2626", fontSize: "14px", marginBottom: "20px" }}>
           {error}
@@ -1626,12 +1813,236 @@ export default function EmitirPage() {
   const [step, setStep] = useState(1);
   const [plan, setPlan] = useState<Propuesta | null>(null);
   const [freq, setFreq] = useState<FrecuenciaPago | null>(null);
+  const [cdMonedaPago, setCdMonedaPago] = useState<CdMonedaPago>("02");
   const [inmueble, setInmueble] = useState<HogarFormState["inmueble"] | null>(null);
   const [asegurado, setAsegurado] = useState<PersonaFormState | null>(null);
   const [tomador, setTomador] = useState<PersonaFormState | null>(null);
   const [tomadorIgual, setTomadorIgual] = useState(true);
   const [cedulaFile, setCedulaFile] = useState<File | null>(null);
   const [cedulaMeta, setCedulaMeta] = useState<CedulaValidationOk | null>(null);
+  const [polizaEmitted, setPolizaEmitted] = useState(false);
+  const [submittingEmision, setSubmittingEmision] = useState(false);
+
+  // Shared SC catalogs cached across steps (also used by test-only autofill).
+  const [propuestas, setPropuestas] = useState<Propuesta[]>([]);
+  const [propuestasLoading, setPropuestasLoading] = useState(SC_ENABLED || SC_DEMO);
+  const [propuestasError, setPropuestasError] = useState("");
+  const [propuestasAttempt, setPropuestasAttempt] = useState(0);
+
+  const [listas, setListas] = useState<ListasInicialesOk | null>(null);
+  const [listasLoading, setListasLoading] = useState(SC_ENABLED || SC_DEMO);
+  const [listasError, setListasError] = useState("");
+  const [listasAttempt, setListasAttempt] = useState(0);
+
+  const [cachedCiudades, setCachedCiudades] = useState<CiudadesOk["ciudades"]>([]);
+  const [cachedSectores, setCachedSectores] = useState<SectoresOk["sectores"]>([]);
+
+  const [autofilling, setAutofilling] = useState(false);
+  const [autofillError, setAutofillError] = useState("");
+
+  useEffect(() => {
+    if (!SC_ENABLED && !SC_DEMO) return;
+    let cancelled = false;
+    scClient.getPropuestas()
+      .then((r) => {
+        if (cancelled) return;
+        const list =
+          r.ok && r.data && typeof r.data === "object" && "propuestas" in r.data
+            ? (r.data as { propuestas?: unknown }).propuestas
+            : null;
+        if (Array.isArray(list)) {
+          setPropuestas(list as PropuestasOk["propuestas"]);
+          setPropuestasError("");
+        } else {
+          setPropuestasError("No se pudieron cargar los planes. " + scResultMessage(r));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPropuestasError("Error al conectar con Seguros Caracas.");
+      })
+      .finally(() => {
+        if (!cancelled) setPropuestasLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [propuestasAttempt]);
+
+  useEffect(() => {
+    if (!SC_ENABLED && !SC_DEMO) return;
+    let cancelled = false;
+    scClient.getListasIniciales()
+      .then((r) => {
+        if (cancelled) return;
+        const data = r.ok && r.data && typeof r.data === "object" ? (r.data as Partial<ListasInicialesOk>) : null;
+        if (data && Array.isArray(data.estados) && Array.isArray(data.indoles)) {
+          setListas({
+            cdError: 0,
+            estados: data.estados,
+            indoles: data.indoles,
+            paises: Array.isArray(data.paises) ? data.paises : [],
+          });
+          setListasError("");
+        } else {
+          setListasError("No se pudieron cargar los catálogos. " + scResultMessage(r));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setListasError("No se pudieron cargar los catálogos de Seguros Caracas.");
+      })
+      .finally(() => {
+        if (!cancelled) setListasLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [listasAttempt]);
+
+  const retryPropuestas = () => {
+    setPropuestasError("");
+    setPropuestasLoading(true);
+    setPropuestasAttempt((n) => n + 1);
+  };
+
+  const retryListas = () => {
+    setListasError("");
+    setListasLoading(true);
+    setListasAttempt((n) => n + 1);
+  };
+
+  const canNavigateTo = (stepId: number): boolean => {
+    if (polizaEmitted || submittingEmision) return false;
+    switch (stepId) {
+      case 1: return true;
+      case 2: return Boolean(plan && freq);
+      case 3: return Boolean(plan && freq && inmueble);
+      case 4: return Boolean(plan && freq && inmueble && asegurado);
+      case 5: return Boolean(plan && freq && inmueble && asegurado && tomador);
+      case 6: return Boolean(plan && freq && inmueble && asegurado && tomador && cedulaFile && cedulaMeta);
+      default: return false;
+    }
+  };
+
+  const handleTestAutofill = async () => {
+    if (!isTestAutofillAllowed(SC_AMBIENTE) || polizaEmitted || submittingEmision || autofilling) return;
+    setAutofillError("");
+
+    setAutofilling(true);
+    try {
+      if (propuestasLoading || listasLoading) {
+        setAutofillError("Los planes y catálogos aún están cargando. Espere un momento y vuelva a intentar.");
+        return;
+      }
+      if (propuestasError || !Array.isArray(propuestas) || propuestas.length === 0) {
+        setAutofillError("No se pudieron cargar los planes de Seguros Caracas. Reintente antes de autocompletar.");
+        return;
+      }
+      if (
+        listasError ||
+        !listas ||
+        !Array.isArray(listas.estados) ||
+        listas.estados.length === 0 ||
+        !Array.isArray(listas.indoles) ||
+        listas.indoles.length === 0
+      ) {
+        setAutofillError("No se pudieron cargar los catálogos iniciales de Seguros Caracas. Reintente antes de autocompletar.");
+        return;
+      }
+
+      const propuesta = propuestas[0];
+      if (!propuesta || !Array.isArray(propuesta.frecuencias)) {
+        setAutofillError("El plan disponible no tiene frecuencias de pago configuradas.");
+        return;
+      }
+      const frecuencia = pickPreferredFrecuencia(propuesta.frecuencias);
+      if (!frecuencia) {
+        setAutofillError("El plan disponible no tiene frecuencias de pago configuradas.");
+        return;
+      }
+
+      const estado = pickBestCatalogItem(listas.estados, PREFERRED_ESTADO_PATTERNS);
+      const indole = pickBestCatalogItem(listas.indoles, PREFERRED_INDOLE_PATTERNS);
+      if (!estado || !indole) {
+        setAutofillError("Los catálogos iniciales no contienen estados o índoles válidos.");
+        return;
+      }
+
+      const ciudadesRes = await scClient.getCiudades(estado.codigo);
+      const rawCiudadesCandidate =
+        ciudadesRes.ok && ciudadesRes.data && typeof ciudadesRes.data === "object" && "ciudades" in ciudadesRes.data
+          ? (ciudadesRes.data as { ciudades?: unknown }).ciudades
+          : null;
+      if (!Array.isArray(rawCiudadesCandidate)) {
+        setAutofillError("No se pudieron cargar las ciudades de Seguros Caracas. " + scResultMessage(ciudadesRes));
+        return;
+      }
+
+      const rawCiudades = rawCiudadesCandidate as CiudadesOk["ciudades"];
+      const fallbackCiudad: Ciudad = { codigo: "-1", descripcion: "SIN CIUDAD", x: "0", y: "0" };
+      const resolvedCiudades = rawCiudades.length > 0 ? rawCiudades : [fallbackCiudad];
+      const ciudad = pickBestCatalogItem(resolvedCiudades, PREFERRED_CIUDAD_PATTERNS) ?? resolvedCiudades[0]!;
+
+      const sectoresRes = await scClient.getSectores(estado.codigo, ciudad.codigo);
+      const rawSectoresCandidate =
+        sectoresRes.ok && sectoresRes.data && typeof sectoresRes.data === "object" && "sectores" in sectoresRes.data
+          ? (sectoresRes.data as { sectores?: unknown }).sectores
+          : null;
+      if (!Array.isArray(rawSectoresCandidate)) {
+        setAutofillError("No se pudieron cargar los sectores de Seguros Caracas. " + scResultMessage(sectoresRes));
+        return;
+      }
+
+      const resolvedSectores = rawSectoresCandidate as SectoresOk["sectores"];
+      if (resolvedSectores.length === 0) {
+        setAutofillError("No se encontraron sectores disponibles para el estado y ciudad seleccionados.");
+        return;
+      }
+      const sector = resolvedSectores[0]!;
+
+      const nextInmueble: HogarFormState["inmueble"] = {
+        ...TEST_INMUEBLE_BASE,
+        cdEstado: estado.codigo,
+        deEstado: estado.descripcion,
+        cdCiudad: ciudad.codigo,
+        deCiudad: ciudad.descripcion,
+        cdSector: sector.codigo,
+        deSector: sector.descripcion,
+        cdPostal: ciudad.cdPostal || TEST_INMUEBLE_BASE.cdPostal,
+        x: sector.x || ciudad.x || "",
+        y: sector.y || ciudad.y || "",
+        cdIndole: indole.codigo,
+      };
+
+      const nextAsegurado: PersonaFormState = {
+        ...TEST_ASEGURADO_PRESET,
+        estado: estado.descripcion || TEST_ASEGURADO_PRESET.estado,
+        ciudad:
+          ciudad.descripcion && ciudad.descripcion.toUpperCase() !== "SIN CIUDAD"
+            ? ciudad.descripcion
+            : estado.descripcion || TEST_ASEGURADO_PRESET.ciudad,
+      };
+
+      const testFile = createTestCedulaFile();
+      const testMeta = await validateCedulaFileClient(testFile, CEDULA_DEFAULT_MAX_BYTES);
+      if (!testMeta.ok) {
+        setAutofillError("No se pudo validar la cédula de prueba: " + testMeta.message);
+        return;
+      }
+
+      setPlan(propuesta);
+      setFreq(frecuencia);
+      setCdMonedaPago(defaultMonedaPagoForPlan(propuesta.cdMoneda));
+      setCachedCiudades(resolvedCiudades);
+      setCachedSectores(resolvedSectores);
+      setInmueble(nextInmueble);
+      setAsegurado(nextAsegurado);
+      setTomadorIgual(true);
+      setTomador({ ...PERSONA_EMPTY });
+      setCedulaFile(testFile);
+      setCedulaMeta(testMeta);
+      setStep(6);
+    } catch {
+      setAutofillError("Error de conexión al cargar los catálogos de prueba.");
+    } finally {
+      setAutofilling(false);
+    }
+  };
 
   if (!SC_ENABLED && !SC_DEMO) return (
     <div style={{ minHeight: "100dvh", backgroundColor: "#fff7f9" }}>
@@ -1651,6 +2062,8 @@ export default function EmitirPage() {
     </div>
   );
 
+  const showTestAutofill = isTestAutofillAllowed(SC_AMBIENTE) && !polizaEmitted;
+
   return (
     <div style={{ minHeight: "100dvh", backgroundColor: "#fff7f9" }}>
       <EnvBanner />
@@ -1666,20 +2079,102 @@ export default function EmitirPage() {
       </nav>
 
       <main style={{ maxWidth: "780px", margin: "0 auto", padding: "48px 24px" }}>
-        <Stepper current={step} />
+        <Stepper
+          current={step}
+          canNavigateTo={canNavigateTo}
+          onSelectStep={(stepId) => setStep(stepId)}
+        />
+
+        {showTestAutofill && (
+          <div
+            style={{
+              marginBottom: "20px",
+              padding: "14px 18px",
+              borderRadius: "8px",
+              backgroundColor: "#fffbeb",
+              border: "1.5px dashed #d97706",
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "#92400e" }}>
+                  Solo ambiente de pruebas
+                </div>
+                <div style={{ fontSize: "13px", color: "#78350f" }}>
+                  Llena todos los pasos con códigos reales de Seguros Caracas y una cédula PNG de prueba.
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={autofilling || submittingEmision}
+                onClick={() => { void handleTestAutofill(); }}
+                style={{
+                  padding: "9px 16px",
+                  borderRadius: "4px",
+                  fontSize: "13px",
+                  fontWeight: 700,
+                  backgroundColor: autofilling ? "#b45309" : submittingEmision ? "#d2c2cb" : "#d97706",
+                  color: "#fff",
+                  border: "none",
+                  cursor: autofilling ? "wait" : submittingEmision ? "not-allowed" : "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {autofilling ? "Cargando catálogos..." : "Autocompletar datos de prueba"}
+              </button>
+            </div>
+            {autofillError && (
+              <div role="alert" style={{ fontSize: "12.5px", color: "#DC2626", fontWeight: 500 }}>
+                {autofillError}
+              </div>
+            )}
+          </div>
+        )}
 
         <div style={{ backgroundColor: "#fff", borderRadius: "12px", padding: "36px", border: "1px solid #d2c2cb", boxShadow: "0 2px 8px rgba(58,19,53,0.06)" }}>
           {step === 1 && (
-            <StepPlan onNext={(p, f) => { setPlan(p); setFreq(f); setStep(2); }} />
+            <StepPlan
+              propuestas={propuestas}
+              loading={propuestasLoading}
+              error={propuestasError}
+              onRetry={retryPropuestas}
+              initialPlan={plan}
+              initialFreq={freq}
+              onNext={(p, f) => {
+                const isNewPlan = !plan || plan.cdOpcion !== p.cdOpcion || plan.cdMoneda !== p.cdMoneda;
+                setPlan(p);
+                setFreq(f);
+                if (isNewPlan) {
+                  setCdMonedaPago(defaultMonedaPagoForPlan(p.cdMoneda));
+                }
+                setStep(2);
+              }}
+            />
           )}
           {step === 2 && (
             <StepInmueble
-              onNext={(i) => { setInmueble(i); setStep(3); }}
+              listas={listas}
+              loadingListas={listasLoading}
+              listasError={listasError}
+              onRetryListas={retryListas}
+              initialInmueble={inmueble}
+              initialCiudades={cachedCiudades}
+              initialSectores={cachedSectores}
+              onNext={(i, nextCiudades, nextSectores) => {
+                setInmueble(i);
+                setCachedCiudades(nextCiudades);
+                setCachedSectores(nextSectores);
+                setStep(3);
+              }}
               onBack={() => setStep(1)}
             />
           )}
           {step === 3 && (
             <StepAsegurado
+              initialAsegurado={asegurado}
               onNext={(a) => { setAsegurado(a); setStep(4); }}
               onBack={() => setStep(2)}
             />
@@ -1687,6 +2182,8 @@ export default function EmitirPage() {
           {step === 4 && asegurado && (
             <StepTomador
               asegurado={asegurado}
+              initialTomador={tomador}
+              initialIgual={tomadorIgual}
               onNext={(t, igual) => { setTomador(t); setTomadorIgual(igual); setStep(5); }}
               onBack={() => setStep(3)}
             />
@@ -1701,11 +2198,21 @@ export default function EmitirPage() {
           )}
           {step === 6 && plan && freq && inmueble && asegurado && tomador && cedulaFile && cedulaMeta && (
             <StepConfirmar
-              plan={plan} freq={freq} inmueble={inmueble}
-              asegurado={asegurado} tomador={tomador} tomadorIgual={tomadorIgual}
-              cedulaFile={cedulaFile} cedulaMeta={cedulaMeta}
+              plan={plan}
+              freq={freq}
+              cdMonedaPago={cdMonedaPago}
+              onChangeMonedaPago={setCdMonedaPago}
+              inmueble={inmueble}
+              asegurado={asegurado}
+              tomador={tomador}
+              tomadorIgual={tomadorIgual}
+              cedulaFile={cedulaFile}
+              cedulaMeta={cedulaMeta}
+              polizaEmitted={polizaEmitted}
               onEditCedula={() => setStep(5)}
               onBack={() => setStep(5)}
+              onPolizaEmitted={() => setPolizaEmitted(true)}
+              onSubmittingChange={setSubmittingEmision}
             />
           )}
         </div>

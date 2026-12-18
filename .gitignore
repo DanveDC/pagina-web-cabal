@@ -48,3 +48,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# confidential partner docs (local only — never commit)
+/docs/seguros-caracas/
